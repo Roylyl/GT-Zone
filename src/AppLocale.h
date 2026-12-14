@@ -1,0 +1,399 @@
+#pragma once
+#include <windows.h>
+#include <atomic>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+namespace i18n {
+enum class Language { System, Simplified, Traditional, English };
+
+namespace detail {
+inline Language systemLanguage(LANGID id = GetUserDefaultUILanguage()) {
+    if (PRIMARYLANGID(id) != LANG_CHINESE) return Language::English;
+    switch (SUBLANGID(id)) {
+    case SUBLANG_CHINESE_TRADITIONAL:
+    case SUBLANG_CHINESE_HONGKONG:
+    case SUBLANG_CHINESE_MACAU:
+    case 0x1f: // zh-Hant
+        return Language::Traditional;
+    default:
+        return Language::Simplified;
+    }
+}
+inline std::atomic<Language> active{systemLanguage()};
+
+struct Translation {
+    std::wstring_view source, english, traditional;
+};
+
+// Keep printf arguments in their original order. Some status lines contain
+// separate fragments around an ID, error code or measured refresh rate.
+inline constexpr Translation phrases[] = {
+    // Navigation and preferences
+    {L"空间桌面", L"Spatial Desktop", L"空間桌面"},
+    {L"显示排列", L"Displays", L"顯示器排列"},
+    {L"头部追踪", L"Head Tracking", L"頭部追蹤"},
+    {L"实时诊断", L"Diagnostics", L"即時診斷"},
+    {L"关于", L"About", L"關於"},
+    {L"设置", L"Settings", L"設定"},
+    {L"捐赠", L"Donate", L"捐贈"},
+    {L"语言", L"Language", L"語言"},
+    {L"显示设置", L"Appearance", L"顯示設定"},
+    {L"跟随系统", L"System", L"跟隨系統"},
+    {L"浅色模式", L"Light", L"淺色模式"},
+    {L"深色模式", L"Dark", L"深色模式"},
+    {L"每次询问", L"Ask every time", L"每次詢問"},
+    {L"最小化", L"Minimize", L"最小化"},
+    {L"完全关闭", L"Exit GT-Zone", L"完全關閉"},
+    {L"完全退出", L"Exit GT-Zone", L"完全退出"},
+    {L"关闭控制台时", L"On close", L"關閉控制台時"},
+    {L"软件更新", L"Software updates", L"軟體更新"},
+    {L"自动检查更新", L"Check automatically", L"自動檢查更新"},
+    {L"检查更新", L"Check for updates", L"檢查更新"},
+    {L"查看发行说明", L"Release notes", L"查看發行說明"},
+    {L"项目主页", L"Homepage", L"專案首頁"},
+    {L"无法打开链接", L"Could not open the link.", L"無法開啟連結"},
+    {L"运行架构", L"Architecture", L"執行架構"},
+    {L"版本", L"Version", L"版本"},
+    {L"开源许可", L"License", L"開放原始碼授權"},
+    {L"关于GT-Zone", L"About GT-Zone", L"關於GT-Zone"},
+    {L"支持GT-Zone", L"Support GT-Zone", L"支持GT-Zone"},
+    {L"点击放大", L"Enlarge", L"點選放大"},
+    {L"支付宝", L"Alipay", L"支付寶"},
+    {L"微信支付", L"WeChat Pay", L"微信支付"},
+    {L"通过PayPal捐赠", L"Donate via PayPal", L"透過PayPal捐贈"},
+    {L"GT-Zone免费使用，捐赠完全自愿。", L"GT-Zone is free. Donations are voluntary.", L"GT-Zone可免費使用，捐贈完全出於自願。"},
+    {L"首选项", L"Preferences", L"偏好設定"},
+    {L"控制台设置", L"Console settings", L"控制台設定"},
+    {L"GT-Zone控制台", L"GT-Zone Console", L"GT-Zone控制台"},
+    {L"打开GT-Zone控制台", L"Open GT-Zone Console", L"開啟GT-Zone控制台"},
+    {L"退出GT-Zone控制台", L"Exit GT-Zone Console", L"退出GT-Zone控制台"},
+    {L"关闭控制台？", L"Close the console?", L"關閉控制台？"},
+    {L"不再提示", L"Don't ask again", L"不再提示"},
+    {L"最小化后，空间桌面会继续运行。", L"Minimize to keep your desktop running.", L"最小化後，空間桌面會繼續執行。"},
+    {L"最小化后，可从任务栏托盘重新打开。", L"Reopen it from the system tray.", L"最小化後，可從工作列通知區域重新開啟。"},
+    {L"全局快捷键", L"Global shortcuts", L"全域快捷鍵"},
+    {L"显示或隐藏控制台", L"Show or hide console", L"顯示或隱藏控制台"},
+    {L"重新居中", L"Recenter", L"重新置中"},
+    {L"停止虚拟屏", L"Stop displays", L"停止虛擬螢幕"},
+    {L"启动空间桌面", L"Start desktop", L"啟動空間桌面"},
+    {L"控制台", L"Console", L"控制台"},
+    {L"居中", L"Center", L"置中"},
+    {L"停止", L"Stop", L"停止"},
+    {L"快捷键冲突，可在输出窗口按Esc停止", L"Shortcut in use. Press Esc in the output window to stop.", L"快捷鍵衝突，可在輸出視窗按Esc停止"},
+    {L"诊断日志", L"Diagnostic log", L"診斷記錄"},
+    {L"日志写入失败", L"Cannot write log", L"記錄寫入失敗"},
+    {L"已导出日志", L"Log exported", L"已匯出記錄"},
+    {L"正在记录", L"Recording", L"記錄中"},
+    {L"导出日志", L"Export log", L"匯出記錄"},
+    {L"导出GT-Zone日志", L"Export GT-Zone log", L"匯出GT-Zone記錄"},
+    {L"CSV日志文件 (*.csv)", L"CSV log files (*.csv)", L"CSV記錄檔 (*.csv)"},
+    {L"无法打开保存窗口（%lu）。", L"Could not open the Save dialog (%lu).", L"無法開啟儲存視窗（%lu）。"},
+    {L"日志导出失败（%lu），请更换文件名或保存位置。", L"Export failed (%lu). Try another file name or folder.", L"匯出記錄失敗（%lu），請更換檔名或儲存位置。"},
+    {L"无法写入日志，请检查本地文件夹的权限和可用空间。", L"Cannot write log. Check folder permissions and available space.", L"無法寫入記錄，請檢查資料夾權限和可用空間。"},
+
+    // Desktop and window management
+    {L"已连接雷鸟GT", L"RayNeo GT connected", L"已連線雷鳥GT"},
+    {L"等待设备连接", L"Waiting for device", L"等待裝置連線"},
+    {L"连接与输出", L"Connection and output", L"連線與輸出"},
+    {L"眼镜", L"Glasses", L"眼鏡"},
+    {L"GT未连接", L"GT disconnected", L"GT未連線"},
+    {L"GT处于复制模式", L"GT display is duplicated", L"GT處於同步顯示模式"},
+    {L"GT头部追踪", L"GT head tracking", L"GT頭部追蹤"},
+    {L"追踪中 · %.0fHz", L"Tracking · %.0f Hz", L"追蹤中 · %.0fHz"},
+    {L"等待姿态数据", L"Waiting for tracking data", L"等待姿態資料"},
+    {L"画面输出", L"Output", L"畫面輸出"},
+    {L"GT全屏", L"GT full screen", L"GT全螢幕"},
+    {L"GT全屏及实屏预览", L"GT + monitor preview", L"GT全螢幕及實體螢幕預覽"},
+    {L"工作区", L"Workspace", L"工作區"},
+    {L"虚拟屏数量", L"Virtual displays", L"虛擬螢幕數量"},
+    {L"%d块扩展屏", L"%d", L"%d個延伸螢幕"},
+    {L"%d块虚拟屏", L"Displays (%d)", L"%d個虛擬螢幕"},
+    {L"1块虚拟屏", L"1 virtual display", L"1個虛擬螢幕"},
+    {L"2块虚拟屏", L"2 virtual displays", L"2個虛擬螢幕"},
+    {L"3块虚拟屏", L"3 virtual displays", L"3個虛擬螢幕"},
+    {L"4块虚拟屏", L"4 virtual displays", L"4個虛擬螢幕"},
+    {L"分辨率与摆放", L"Resolution and layout", L"解析度與排列"},
+    {L"自动将GT窗口移到A屏", L"Move GT windows to A", L"自動將GT視窗移到A螢幕"},
+    {L"找回窗口", L"Recover", L"找回視窗"},
+    {L"画面", L"Display", L"畫面"},
+    {L"虚拟桌面A", L"Virtual desktop A", L"虛擬桌面A"},
+    {L"GPU源纹理", L"GPU source texture", L"GPU來源紋理"},
+    {L"视角", L"View", L"視角"},
+    {L"原始分辨率", L"Native resolution", L"原始解析度"},
+    {L"正在找回窗口…", L"Recovering windows…", L"正在找回視窗…"},
+    {L"GT上没有可找回的窗口", L"No windows to recover on GT", L"GT上沒有可找回的視窗"},
+    {L"已移到A屏 %d个窗口", L"Windows moved to A (%d)", L"已將%d個視窗移到A螢幕"},
+    {L"  ·  %d个未移回", L"  ·  %d not moved", L"  ·  %d個未移回"},
+    {L"自动移窗未完全启用，可点击“找回窗口”。", L"Automatic move unavailable. Select Recover.", L"自動移動視窗未完全啟用，可點選「找回視窗」。"},
+    {L"等待GT姿态数据", L"Waiting for GT tracking data", L"等待GT姿態資料"},
+    {L"请连接GT并启用独立显示。", L"Connect GT and enable an independent display.", L"請連接GT並啟用獨立顯示。"},
+    {L"请确认GT已切换到2D和Follow（随行）模式。", L"Make sure GT is in 2D and Follow mode.", L"請確認GT已切換至2D和Follow（隨行）模式。"},
+    {L"GT-Zone · 空间桌面提示", L"GT-Zone · Spatial Desktop", L"GT-Zone · 空間桌面提示"},
+    {L"检测到空间键，请确认GT仍在Follow模式。", L"Mode button pressed. Make sure GT is still in Follow mode.", L"偵測到空間鍵，請確認GT仍處於Follow模式。"},
+
+    // Display arrangement
+    {L"物理屏", L"Monitor", L"實體螢幕"},
+    {L"重置排列", L"Reset", L"重設排列"},
+    {L"同步空间布局  ·  开", L"Sync layout  ·  On", L"同步空間配置  ·  開"},
+    {L"同步空间布局  ·  关", L"Sync layout  ·  Off", L"同步空間配置  ·  關"},
+    {L"正在应用", L"Applying", L"套用中"},
+    {L"应用排列", L"Apply", L"套用排列"},
+    {L"主屏", L"Primary", L"主螢幕"},
+    {L"已生效", L"Active", L"已套用"},
+    {L"计划", L"Planned", L"預設"},
+    {L"桌面分辨率", L"Resolution", L"桌面解析度"},
+    {L"自定义", L"Custom", L"自訂"},
+    {L"自定义宽高…", L"Custom size…", L"自訂寬高…"},
+    {L"空间角度", L"Orientation", L"空間角度"},
+    {L"左右(°)", L"Yaw (°)", L"左右(°)"},
+    {L"上下(°)", L"Pitch (°)", L"上下(°)"},
+    {L"尺寸与距离", L"Size and distance", L"尺寸與距離"},
+    {L"宽度(m)", L"Width (m)", L"寬度(m)"},
+    {L"距离(m)", L"Dist. (m)", L"距離(m)"},
+    {L"刷新率", L"Refresh rate", L"更新頻率"},
+    {L"向右扩展", L"Extend right", L"向右延伸"},
+    {L"向左扩展", L"Extend left", L"向左延伸"},
+    {L"向上扩展", L"Extend up", L"向上延伸"},
+    {L"向下扩展", L"Extend down", L"向下延伸"},
+    {L"排列尚未应用", L"Layout not applied", L"尚未套用排列"},
+    {L"屏幕边缘未相连", L"Display edges must touch", L"螢幕邊緣未相連"},
+    {L"请将屏幕边缘相连，并避免重叠。", L"Connect the display edges without overlap.", L"請將螢幕邊緣相連，並避免重疊。"},
+    {L"屏幕宽度和观看距离范围为0.2到20米。", L"Width and distance must be between 0.2 and 20 m.", L"螢幕寬度和觀看距離須介於0.2至20公尺。"},
+    {L"请输入320×200到8192×8192范围内的整数宽高。", L"Enter whole numbers from 320×200 to 8192×8192.", L"請輸入320×200至8192×8192範圍內的整數寬高。"},
+    {L"上下角度范围为-85°到85°。", L"Pitch must be between -85° and 85°.", L"上下角度須介於-85°至85°。"},
+    {L"左右角度范围为-180°到180°。", L"Yaw must be between -180° and 180°.", L"左右角度須介於-180°至180°。"},
+    {L"水平视场角范围为20°到120°。", L"Horizontal FOV must be between 20° and 120°.", L"水平視角須介於20°至120°。"},
+    {L"物理显示布局已变化，已恢复自动排列。确认后请重新启动。", L"Display setup changed. Check the reset layout and start again.", L"實體螢幕配置已變更。請確認自動排列後重新啟動。"},
+
+    // Tracking and diagnostics
+    {L"响应与稳定性", L"Response and stability", L"反應與穩定性"},
+    {L"运动预测", L"Motion prediction", L"動作預測"},
+    {L"静止稳像强度", L"Stabilization at rest", L"靜止穩像強度"},
+    {L"水平视场角(°)", L"Horizontal FOV (°)", L"水平視角(°)"},
+    {L"轴向校正", L"Axis calibration", L"軸向校正"},
+    {L"轴顺序", L"Axis order", L"軸順序"},
+    {L"偏航 · 俯仰 · 侧倾", L"Yaw · Pitch · Roll", L"偏航 · 俯仰 · 側傾"},
+    {L"偏航 · 侧倾 · 俯仰", L"Yaw · Roll · Pitch", L"偏航 · 側傾 · 俯仰"},
+    {L"俯仰 · 偏航 · 侧倾", L"Pitch · Yaw · Roll", L"俯仰 · 偏航 · 側傾"},
+    {L"俯仰 · 侧倾 · 偏航", L"Pitch · Roll · Yaw", L"俯仰 · 側傾 · 偏航"},
+    {L"侧倾 · 偏航 · 俯仰", L"Roll · Yaw · Pitch", L"側傾 · 偏航 · 俯仰"},
+    {L"侧倾 · 俯仰 · 偏航", L"Roll · Pitch · Yaw", L"側傾 · 俯仰 · 偏航"},
+    {L"偏航 · 向右转头", L"Yaw · Turn right", L"偏航 · 向右轉頭"},
+    {L"俯仰 · 抬头", L"Pitch · Look up", L"俯仰 · 抬頭"},
+    {L"侧倾 · 向右倾斜", L"Roll · Tilt right", L"側傾 · 向右傾斜"},
+    {L"反向", L"Invert", L"反向"},
+    {L"打开记录文件夹", L"Open log folder", L"開啟記錄資料夾"},
+    {L"USB与姿态", L"USB and tracking", L"USB與姿態"},
+    {L"设备ID与固件", L"Device ID and firmware", L"裝置ID與韌體"},
+    {L"当前接口", L"Interface", L"使用中介面"},
+    {L"最近收包", L"Last packet", L"最近收包"},
+    {L"更新率", L"Sample rate", L"取樣率"},
+    {L"偏航", L"Yaw", L"偏航"},
+    {L"俯仰", L"Pitch", L"俯仰"},
+    {L"侧倾", L"Roll", L"側傾"},
+    {L"角速度", L"Angular speed", L"角速度"},
+    {L"运动状态", L"Motion", L"動作狀態"},
+    {L"未连接", L"Offline", L"未連線"},
+    {L"静止", L"Still", L"靜止"},
+    {L"运动", L"Moving", L"移動中"},
+    {L"捕获与输出", L"Capture and output", L"擷取與輸出"},
+    {L"虚拟屏%c", L"Display %c", L"虛擬螢幕%c"},
+    {L"捕获 %.1ffps", L"Capture %.1f fps", L"擷取 %.1ffps"},
+    {L"实屏 %.1ffps", L"Preview %.1f fps", L"預覽 %.1ffps"},
+    {L"实屏已断开", L"Monitor disconnected", L"實體螢幕已中斷連線"},
+    {L"低延迟队列", L"Low latency", L"低延遲佇列"},
+    {L"常规队列", L"Standard", L"一般佇列"},
+    {L"GT输出", L"GT output", L"GT輸出"},
+    {L"%d×%d%s  ·  渲染 %.1ffps  ·  %s", L"%d×%d%s  ·  Render %.1f fps  ·  %s", L"%d×%d%s  ·  算繪 %.1ffps  ·  %s"},
+    {L"等待启动", L"Not started", L"等待啟動"},
+    {L"姿态状态", L"Tracking status", L"姿態狀態"},
+    {L"%s   ·   %llu包   ·   %s", L"%s   ·   %llu packets   ·   %s", L"%s   ·   %llu個封包   ·   %s"},
+    {L"零偏已校准", L"Bias calibrated", L"零偏已校正"},
+    {L"等待静止", L"Hold still", L"等待靜止"},
+
+    // USB and tracking states
+    {L"单接口", L"Single interface", L"單一介面"},
+    {L"等待眼镜接入", L"Waiting for glasses", L"等待眼鏡連線"},
+    {L"等待IMU数据", L"Waiting for IMU", L"等待IMU資料"},
+    {L"跟踪中 · 请静止1秒", L"Hold still for 1 s", L"追蹤中 · 請靜止1秒"},
+    {L"静止跟踪中", L"Tracking at rest", L"靜止追蹤中"},
+    {L"未收到有效IMU帧 · 正在重试", L"No IMU data · Retrying", L"未收到有效IMU資料 · 正在重試"},
+    {L"无匹配的传感器报告", L"No matching sensor report", L"無相符的感測器報告"},
+    {L"已停止", L"Stopped", L"已停止"},
+    {L"姿态跟踪中", L"Tracking", L"姿態追蹤中"},
+    {L"姿态中断 · 正在重连", L"Tracking lost · Reconnecting", L"姿態中斷 · 正在重新連線"},
+    {L"Air系列 1BBB:AF50", L"Air series 1BBB:AF50", L"Air系列 1BBB:AF50"},
+    {L"GT系列 3941:AF50", L"GT series 3941:AF50", L"GT系列 3941:AF50"},
+    {L"HID打开失败 · ", L"HID open failed · ", L"HID開啟失敗 · "},
+
+    // Update check
+    {L"尚未检查更新", L"Not checked yet", L"尚未檢查更新"},
+    {L"发行页不可访问（404）", L"Release page unavailable (404)", L"無法存取發行頁面（404）"},
+    {L"GitHub拒绝访问或已限流", L"GitHub denied or limited access", L"GitHub拒絕存取或已限制流量"},
+    {L"检查过于频繁，请稍后再试", L"Too many requests. Try later.", L"檢查過於頻繁，請稍後再試"},
+    {L"检查更新超时", L"Update check timed out", L"檢查更新逾時"},
+    {L"检查失败（", L"Check failed (", L"檢查失敗（"},
+    {L"发行信息格式异常", L"Invalid release data", L"發行資訊格式異常"},
+    {L"暂无正式版", L"No stable releases yet", L"暫無正式版"},
+    {L"已是最新版本", L"Up to date", L"已是最新版本"},
+    {L"发现新版本", L"Update available · ", L"發現新版本"},
+    {L"无法连接GitHub", L"Cannot connect to GitHub", L"無法連線至GitHub"},
+    {L"发行信息过大", L"Release data too large", L"發行資訊過大"},
+    {L"正在检查更新…", L"Checking for updates…", L"正在檢查更新…"},
+    {L"检查更新失败", L"Update check failed", L"檢查更新失敗"},
+    {L"无法启动更新检查", L"Cannot start update check", L"無法啟動更新檢查"},
+
+    // Session, GT mode and rendering
+    {L"等待GT重新连接，可按停止回收虚拟屏。", L"Waiting for GT. Select Stop to remove virtual displays.", L"等待GT重新連線，可按停止移除虛擬螢幕。"},
+    {L"等待GT姿态恢复", L"Waiting for GT tracking", L"等待GT恢復追蹤"},
+    {L"等待Windows恢复虚拟扩展屏…", L"Waiting for Windows to restore extended displays…", L"等待Windows還原延伸螢幕…"},
+    {L"建立空间桌面失败。", L"Could not start the spatial desktop.", L"建立空間桌面失敗。"},
+    {L"空间锚定中", L"Tracking the anchored desktop", L"空間定位中"},
+    {L"请在Win+P中选择扩展，等待GT独立输出…", L"Select Extend in Win+P and wait for GT…", L"請在Win+P選擇延伸，等待GT獨立輸出…"},
+    {L"无法建立输出窗口。", L"Could not create the output window.", L"無法建立輸出視窗。"},
+    {L"虚拟显示器已断开，请重新启动空间桌面。", L"Virtual display disconnected. Restart the spatial desktop.", L"虛擬顯示器已中斷連線，請重新啟動空間桌面。"},
+    {L"已结束空间桌面。", L"Spatial desktop stopped.", L"已結束空間桌面。"},
+    {L"正在等待首帧…", L"Waiting for the first frame…", L"正在等待第一個畫面…"},
+    {L"正在恢复捕获 · ", L"Resuming capture · ", L"正在恢復擷取 · "},
+    {L"正在建立Windows扩展屏…", L"Creating Windows displays…", L"正在建立Windows延伸螢幕…"},
+    {L"正在移回窗口并回收虚拟屏…", L"Restoring windows and removing displays…", L"正在移回視窗並移除虛擬螢幕…"},
+    {L"正在停止捕获并移回窗口…", L"Stopping capture and restoring windows…", L"正在停止擷取並移回視窗…"},
+    {L" 回收失败：", L" Could not remove displays. ", L" 移除虛擬螢幕失敗。"},
+    {L" GT刷新率恢复失败。", L" Could not restore the GT refresh rate.", L" 無法還原GT更新頻率。"},
+    {L"GT当前为", L"GT is at ", L"GT目前為"},
+    {L"Hz，请切到120Hz后重试。", L" Hz. Switch to 120 Hz and retry.", L"Hz，請切換至120Hz後重試。"},
+    {L"无法读取GT独立显示模式，请检查连接和扩展设置。", L"Cannot read GT mode. Check the connection and extended layout.", L"無法讀取GT獨立顯示模式，請檢查連線和延伸設定。"},
+    {L"无法确认GT原刷新率，未切换显示模式。", L"Could not read the GT refresh rate. Mode unchanged.", L"無法確認GT原更新頻率，未切換顯示模式。"},
+    {L"GT当前分辨率不支持120Hz，请检查眼镜显示模式。", L"120 Hz is unavailable at this resolution. Check the GT display mode.", L"GT目前的解析度不支援120Hz，請檢查眼鏡顯示模式。"},
+    {L"GT切换到120Hz失败（", L"Could not switch GT to 120 Hz (", L"GT切換至120Hz失敗（"},
+    {L"Windows未确认GT已切换到120Hz。", L"Windows did not confirm 120 Hz on GT.", L"Windows未確認GT已切換至120Hz。"},
+    {L"）。", L").", L"）。"},
+    {L"）", L")", L"）"},
+    {L"捕获或渲染", L"Capture or rendering", L"擷取或算繪"},
+    {L"捕获源已断开，请重新启动空间桌面", L"Capture source disconnected. Restart the spatial desktop.", L"擷取來源已中斷連線，請重新啟動空間桌面"},
+    {L"初始化D3D11", L"D3D11 initialization", L"初始化D3D11"},
+    {L"此会话不支持Windows.Graphics.Capture", L"This session does not support Windows.Graphics.Capture.", L"此工作階段不支援Windows.Graphics.Capture"},
+    {L"画面尺寸超出D3D11支持范围", L"Image dimensions exceed D3D11 limits.", L"畫面尺寸超出D3D11支援範圍"},
+    {L"屏幕宽度和距离必须大于零", L"Width and distance must be positive.", L"螢幕寬度和距離必須大於零"},
+    {L"启动Windows屏幕捕获", L"Windows capture startup", L"啟動Windows螢幕擷取"},
+    {L"请提供输出窗口和1至4个显示器", L"Select an output window and 1–4 displays.", L"請提供輸出視窗和1至4個顯示器"},
+    {L"尚未初始化渲染器", L"Renderer not initialized.", L"尚未初始化算繪器"},
+    {L"失败", L" failed", L"失敗"},
+    {L"实屏窗口不可用", L"Preview window unavailable.", L"實體螢幕預覽視窗無法使用"},
+    {L"视场角或屏幕数量不正确", L"Invalid field of view or display count.", L"視角或螢幕數量不正確"},
+    {L"头部姿态无效", L"Invalid head pose.", L"頭部姿態無效"},
+    {L"未收到虚拟屏画面，请确认已扩展桌面", L"No frames received. Check that the desktop is extended.", L"未收到虛擬螢幕畫面，請確認已延伸桌面"},
+
+    // Display configuration and driver
+    {L" 退出前未能复查物理屏设置，已跳过模式恢复", L" Could not verify monitor settings. Restore skipped.", L" 結束前無法重新檢查實體螢幕設定，已略過還原"},
+    {L"布局超出Windows桌面坐标范围", L"Layout exceeds Windows desktop bounds.", L"配置超出Windows桌面座標範圍"},
+    {L"个窗口未能确认移回物理屏", L")", L"個視窗未能確認移回實體螢幕"},
+    {L"没有检测到独立扩展屏，请检查Cherry驱动、分辨率和Windows显示设置", L"No extended display found. Check the Cherry driver, resolution and Windows settings.", L"未偵測到獨立延伸螢幕，請檢查Cherry驅動程式、解析度和Windows顯示設定"},
+    {L"屏幕", L"Display ", L"螢幕"},
+    {L"启动时原有显示器已更换，请重新确认排列", L"Display setup changed during startup. Check the layout.", L"啟動時原顯示器已更換，請重新確認排列"},
+    {L"请保持运行中的屏幕数量", L"Stop the desktop before changing the display count.", L"變更螢幕數量前請停止空間桌面"},
+    {L"请求", L" requested ", L"要求"},
+    {L"请让所有屏幕通过边缘相连，不能留缝或只在角点相接", L"Connect displays along their edges. Avoid gaps and corner-only contact.", L"請讓所有螢幕邊緣相連，避免留縫或僅在角落相接"},
+    {L"请选择1至4块虚拟屏", L"Select 1–4 virtual displays.", L"請選擇1至4個虛擬螢幕"},
+    {L"驱动未确认回收本次虚拟屏", L"Driver did not confirm display removal.", L"驅動程式未確認移除本次虛擬螢幕"},
+    {L"驱动状态已被其他程序更改", L"Another app changed the driver state.", L"驅動程式狀態已被其他程式變更"},
+    {L"未能读取退出前显示布局，无法确认窗口位置，已跳过模式恢复", L"Cannot read the layout or verify window positions. Restore skipped.", L"無法讀取結束前的顯示配置或確認視窗位置，已略過還原"},
+    {L"未能枚举所有待移回窗口", L"Could not list all windows to restore.", L"無法列出所有待移回的視窗"},
+    {L"未找到本次创建的虚拟屏", L"This session’s virtual display was not found.", L"找不到本次建立的虛擬螢幕"},
+    {L"未找到可接收窗口的物理屏", L"No physical monitor is available for these windows.", L"找不到可接收視窗的實體螢幕"},
+    {L"未找到GT显示器", L"GT display not found.", L"找不到GT顯示器"},
+    {L"无法创建通信事件", L"Could not create a driver communication event.", L"無法建立通訊事件"},
+    {L"无法读取Windows当前布局", L"Cannot read the current Windows layout.", L"無法讀取Windows目前的配置"},
+    {L"无法还原原有显示器的分辨率，请等待显示稳定后重试", L"Could not restore the resolution. Wait for the displays to settle and retry.", L"無法還原顯示器解析度，請等待畫面穩定後重試"},
+    {L"无法获取当前Windows桌面", L"Cannot read the current Windows desktop.", L"無法取得目前的Windows桌面"},
+    {L"无法记录待移动窗口", L"Could not record the windows to move.", L"無法記錄待移動的視窗"},
+    {L"无法连接Cherry虚拟显示驱动，请确认virtual-display-rs 0.4已运行", L"Cannot connect to Cherry. Check that virtual-display-rs 0.4 is running.", L"無法連接Cherry虛擬顯示驅動程式，請確認virtual-display-rs 0.4已執行"},
+    {L"无法同时启用原显示器和虚拟屏，正在还原桌面", L"Cannot enable both original and virtual displays. Restoring the desktop.", L"無法同時啟用原顯示器和虛擬螢幕，正在還原桌面"},
+    {L"物理显示布局已变化，请重新启动空间桌面", L"Display setup changed. Restart the spatial desktop.", L"實體顯示配置已變更，請重新啟動空間桌面"},
+    {L"虚拟屏", L"Virtual display ", L"虛擬螢幕"},
+    {L"虚拟屏不再是独立扩展屏", L"Virtual display is no longer extended.", L"虛擬螢幕已非獨立延伸螢幕"},
+    {L"虚拟屏宽高需在320×200到8192×8192之间", L"Use dimensions from 320×200 to 8192×8192.", L"虛擬螢幕尺寸須介於320×200至8192×8192"},
+    {L"虚拟屏已断开或属于其他会话", L"Virtual display disconnected or owned by another session.", L"虛擬螢幕已中斷連線或屬於其他工作階段"},
+    {L"虚拟屏支持60Hz、90Hz或120Hz", L"Choose 60, 90 or 120 Hz.", L"虛擬螢幕支援60Hz、90Hz或120Hz"},
+    {L"虚拟显示驱动通信失败", L"Virtual display driver communication failed.", L"虛擬顯示驅動程式通訊失敗"},
+    {L"虚拟显示驱动未返回有效状态", L"Invalid virtual display driver state.", L"虛擬顯示驅動程式未傳回有效狀態"},
+    {L"虚拟显示驱动响应超时", L"Virtual display driver timed out.", L"虛擬顯示驅動程式回應逾時"},
+    {L"虚拟显示驱动写入不完整", L"Incomplete write to the virtual display driver.", L"虛擬顯示驅動程式寫入不完整"},
+    {L"虚拟显示驱动已断开", L"Virtual display driver disconnected.", L"虛擬顯示驅動程式已中斷連線"},
+    {L"有", L"Unconfirmed window moves (", L"有"},
+    {L"与其他显示器重叠，请拖到空白区域", L" overlaps another display. Drag it to a free area.", L"與其他顯示器重疊，請拖到空白區域"},
+    {L"在线排列时请保持当前分辨率和刷新率", L"Stop the desktop before changing resolution or refresh rate.", L"線上排列時請保留目前的解析度和更新頻率"},
+    {L"找不到原有桌面", L"Original desktop not found.", L"找不到原有桌面"},
+    {L"Cherry驱动没有足够的空闲接口", L"Not enough free Cherry display slots.", L"Cherry驅動程式沒有足夠的可用介面"},
+    {L"Hz，Windows实际为", L" Hz. Windows applied ", L"Hz，Windows實際為"},
+    {L"Windows拒绝虚拟屏布局或分辨率", L"Windows rejected the layout or resolution.", L"Windows拒絕虛擬螢幕配置或解析度"},
+    {L"Windows仍在切换显示布局", L"Windows is still changing the display layout.", L"Windows仍在切換顯示配置"},
+    {L"Windows未按指定坐标或分辨率应用布局，正在还原原桌面", L"Windows did not apply the requested layout. Restoring the desktop.", L"Windows未依指定座標或解析度套用配置，正在還原原桌面"},
+    {L"Windows未按指定坐标排列显示器，请检查布局", L"Windows did not apply these positions. Check the layout.", L"Windows未依指定座標排列顯示器，請檢查配置"},
+    {L"Windows未将虚拟屏A设为主显示器，正在恢复GT", L"Windows did not make A primary. Restoring GT.", L"Windows未將虛擬螢幕A設為主顯示器，正在還原GT"},
+    {L"Windows未能恢复原显示模式", L"Windows could not restore the original display mode.", L"Windows無法還原原顯示模式"},
+    {L"Windows无法把虚拟屏切换为独立扩展屏", L"Windows could not extend the desktop to the virtual display.", L"Windows無法將虛擬螢幕切換為獨立延伸螢幕"},
+    {L"Windows虚拟显示操作失败", L"Windows display operation failed.", L"Windows虛擬顯示操作失敗"},
+};
+
+// Index once, not on every paint. Prefer the longest matching phrase so
+// "虚拟屏数量" wins over "虚拟屏", including inside a composed status line.
+inline const Translation* match(std::wstring_view rest) {
+    static const auto index = [] {
+        std::unordered_multimap<wchar_t, const Translation*> map;
+        map.reserve(std::size(phrases));
+        for (const auto& p : phrases) map.emplace(p.source.front(), &p);
+        return map;
+    }();
+    const auto [first, end] = index.equal_range(rest.front());
+    const Translation* best = nullptr;
+    for (auto it = first; it != end; ++it) {
+        const auto* p = it->second;
+        if (best && p->source.size() <= best->source.size()) continue;
+        if (p->source == L"有" && (rest.size()<2 || rest[1]<L'0' || rest[1]>L'9')) continue;
+        if (rest.starts_with(p->source)) best = p;
+    }
+    return best;
+}
+} // namespace detail
+
+inline void set(Language language) {
+    detail::active.store(language == Language::System ? detail::systemLanguage() : language,
+                         std::memory_order_relaxed);
+}
+
+inline bool english() {
+    return detail::active.load(std::memory_order_relaxed) == Language::English;
+}
+
+inline std::wstring tr(const std::wstring& value) {
+    const auto language = detail::active.load(std::memory_order_relaxed);
+    if (language == Language::Simplified || value.empty()) return value;
+    // Language names stay in their own script; rendered numbers, English
+    // strings and device identifiers never need a dictionary lookup.
+    if (value == L"简体中文" || value == L"繁體中文") return value;
+    bool hasHan = false;
+    for (wchar_t c : value) {
+        if (c >= 0x3400 && c <= 0x9fff) { hasHan = true; break; }
+    }
+    if (!hasHan) return value;
+
+    std::wstring_view rest(value);
+    std::wstring out;
+    while (!rest.empty()) {
+        if (const auto* p = detail::match(rest)) {
+            const auto text = language == Language::English ? p->english : p->traditional;
+            if (p->source.size() == value.size()) return std::wstring(text);
+            out.append(text);
+            rest.remove_prefix(p->source.size());
+        } else {
+            out.push_back(rest.front());
+            rest.remove_prefix(1);
+        }
+    }
+    return out;
+}
+} // namespace i18n

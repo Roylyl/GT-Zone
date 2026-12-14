@@ -1,0 +1,801 @@
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#pragma comment(lib,"comdlg32.lib")
+#include <shellapi.h>
+#include <dwmapi.h>
+#include <cstring>
+#include <cwchar>
+#include <cstdarg>
+#include <algorithm>
+#include "Session.h"
+#include "Canvas.h"
+#include "Journal.h"
+#include "Hotkeys.h"
+#include "Layout.h"
+#include "WindowRouter.h"
+#include "Tray.h"
+#include "Donation.h"
+#include "UpdateCheck.h"
+
+namespace {
+using namespace theme;
+constexpr int W=968,H=724;
+constexpr wchar_t mainClass[]=L"GT-Zone.Console",viewClass[]=L"GT-Zone.View";
+constexpr UINT refresh=11,showConsole=WM_APP+25,exitConsole=WM_APP+26;
+constexpr int axisId=21,exportId=22,centerId=23,startId=24,outId=26,twoId=27,
+    logId=28,fovId=29,flipId=31,resId=40,sideId=41,wideId=42,highId=43,yawId=44,pitchId=45,widthId=46,distId=47,refreshId=48;
+constexpr unsigned refreshRates[]={60,90,120};
+const vector<wstring> outputLabels={L"GT全屏",L"GT全屏及实屏预览"};
+const vector<wstring> closeLabels={L"每次询问",L"最小化",L"完全退出"};
+const vector<wstring> languageLabels={L"跟随系统",L"简体中文",L"繁體中文",L"English"};
+constexpr int themeId=10, languageId=13,updateId=14,releaseId=15,autoUpdateId=16,
+    homeId=17,licenseId=18,paypalId=19,codeId=34,dismissId=37;
+constexpr wchar_t releasesUrl[]=L"https://github.com/Roylyl/GT-Zone/releases";
+constexpr wchar_t homepageUrl[]=L"https://github.com/Roylyl/GT-Zone";
+constexpr const wchar_t* paymentNames[]={L"微信支付",L"支付宝",L"AlipayHK"};
+const vector<wstring> sides={L"向右扩展",L"向左扩展",L"向上扩展",L"向下扩展"};
+const vector<wstring> orders={L"偏航 · 俯仰 · 侧倾",L"偏航 · 侧倾 · 俯仰",L"俯仰 · 偏航 · 侧倾",L"俯仰 · 侧倾 · 偏航",L"侧倾 · 偏航 · 俯仰",L"侧倾 · 俯仰 · 偏航"};
+constexpr int presets[][2]={{1920,1080},{2560,1440},{3840,2160}};
+wstring fmt(const wchar_t* format,...){
+    wchar_t buf[512];va_list args;va_start(args,format);
+    auto localized=i18n::tr(format);
+    _vsnwprintf_s(buf,_TRUNCATE,localized.c_str(),args);va_end(args);return buf;
+}
+struct Hit {int id;RECT rect;wstring value;bool edit;};
+struct Console {
+    HWND main{},view{},mirror{},editor{};
+    HFONT editFont{};
+    HINSTANCE module=GetModuleHandleW(nullptr);
+    float scale=1;
+    Settings cfg;
+    Session session;
+    Journal journal;
+    Hotkeys hotkeys;
+    WindowRouter router;
+    Tray tray;
+    Appearance appearance=Appearance::System;
+    i18n::Language language=i18n::Language::System;
+    DonationCode codes[3],expanded[3];
+    int zoom=-1;
+    UpdateCheck update;
+    bool autoUpdates=true;
+    gt_updates::Schedule updateSchedule;
+    CloseAction closeAction=CloseAction::Ask;
+    bool minimizedToTray{},askingClose{},quitAfterPrompt{};
+    bool autoMove=true;
+    ULONGLONG windowNoticeUntil{};
+    wstring windowNotice;
+    ULONGLONG exportedUntil{};
+    Destination dest;
+    vector<Hit> hits;
+    int hover{},editing{};
+    bool running{},stopping{},exiting{},hasGT{},hasDesktop{},warnFollow{},mapped{true},ending{};
+    unsigned modeEvents{};
+    ULONGLONG nextSample{};
+    wstring gtNote=L"GT未连接",message,ini,lastDevice,lastNote;
+    ImuSample sample;
+    pose::Angles angles;
+    Diagnostics diag;
+    int page{},selected{},moving=-1,slider{};
+    float diagramScale=1;
+    POINT origin{},mouse{};
+    vector<RECT> physical;
+    RECT gtRect{};
+    vector<DisplayRequest> layoutDraft;
+    bool waiting{},collapsed{};
+    const static int applyId=84,resetId=85,linkId=86,recoverId=87,autoMoveId=88,closeActionId=89;
+    void invalidate(){InvalidateRect(main,nullptr,FALSE);}
+    void applyAppearance(){
+        theme::apply(appearance);
+        BOOL enabled=theme::dark;
+        for(auto hwnd:{main,mirror}){
+            if(hwnd)DwmSetWindowAttribute(hwnd,DWMWA_USE_IMMERSIVE_DARK_MODE,&enabled,sizeof(enabled));
+        }
+        if(editor)InvalidateRect(editor,nullptr,TRUE);
+        invalidate();
+    }
+    void applyLanguage(){
+        i18n::set(language);
+        SetWindowTextW(main,consoleTitle().c_str());
+        tray.refreshText();
+        invalidate();
+    }
+    void checkAutomatically(ULONGLONG now){
+        if(updateSchedule.due(now,autoUpdates))update.start();
+    }
+    void openLink(const wstring& url){
+        if((INT_PTR)ShellExecuteW(main,L"open",url.c_str(),nullptr,nullptr,SW_SHOWNORMAL)<=32)
+            message=L"无法打开链接";
+    }
+    void refreshTopology(){
+        topology::Snapshot s;
+        bool read=s.read();
+        hasGT=read && s.gt() && !s.mirrored();
+        hasDesktop=read && s.desktop();
+        if(read && !hasDesktop && !running)cfg.output=OutputMode::GT;
+        if(!running){
+            gtRect=hasGT?s.gt()->rect:RECT{};
+            physical.clear();
+            for(auto& o:s.outputs)if(o.monitor && std::none_of(physical.begin(),physical.end(),[&](auto& a){return EqualRect(&a,&o.rect);}))physical.push_back(o.rect);
+        }
+        gtNote=L"GT未连接";
+        if(auto p=s.gt())gtNote=fmt(L"GT · %ld×%ld · %uHz",p->rect.right-p->rect.left,p->rect.bottom-p->rect.top,p->hz);
+        if(s.mirrored())gtNote=L"GT处于复制模式";
+    }
+    void change(){
+        session.imu.setTuning(cfg.prediction,cfg.stability);
+        if(running)session.update(cfg);
+        invalidate();
+    }
+    void persist(bool save) {
+        if(ini.empty())return;
+        auto field=[&](wstring name,int value,int lo,int hi){
+            if(save){WritePrivateProfileStringW(L"GT-Zone",name.c_str(),std::to_wstring(value).c_str(),ini.c_str());return value;}
+            auto read=(int)GetPrivateProfileIntW(L"GT-Zone",name.c_str(),value,ini.c_str());
+            return std::clamp(read,lo,hi);
+        };
+        cfg.number=field(L"screens",cfg.number,1,4);
+        // The former preview-only value (1) must never start a session.
+        cfg.output=field(L"output",cfg.output==OutputMode::Both?2:0,0,2)==2?OutputMode::Both:OutputMode::GT;
+        closeAction=CloseAction(field(L"closeAction",int(closeAction),0,2));
+        appearance=Appearance(field(L"appearance",int(appearance),0,2));
+        language=i18n::Language(field(L"language",int(language),0,3));
+        autoUpdates=field(L"autoUpdates",autoUpdates,0,1)!=0;
+        cfg.linkSpace=field(L"linkSpace",cfg.linkSpace,0,1)!=0;
+        autoMove=field(L"moveGTWindows",autoMove,0,1)!=0;
+        cfg.prediction=field(L"prediction",cfg.prediction,0,15);
+        cfg.stability=field(L"stability",cfg.stability,0,100);
+        cfg.fov=field(L"fov",int(roundf(cfg.fov*10)),200,1200)/10.f;
+        cfg.axes.order=field(L"order",cfg.axes.order,0,5);
+        for(int i=0;i<3;++i)cfg.axes.reverse[i]=field(fmt(L"reverse%d",i),cfg.axes.reverse[i],0,1)!=0;
+        for(int i=0;i<4;++i){
+            const wstring key(1,wchar_t('A'+i));
+            auto& d=cfg.mode[i];auto& p=cfg.plane[i];
+            d.width=field(key+L"PixelsX",d.width,320,8192);d.height=field(key+L"PixelsY",d.height,200,8192);
+            int hz=field(key+L"RefreshHz",d.hz,60,120);
+            d.hz=hz==60||hz==90?hz:120;
+            d.side=DisplaySide(field(key+L"Side",int(d.side),0,3));
+            d.positioned=field(key+L"Placed",d.positioned,0,1)!=0;
+            d.left=field(key+L"Left",d.left,-32768,32768);
+            d.top=field(key+L"Top",d.top,-32768,32768);
+            p.yaw=field(key+L"Yaw",int(roundf(p.yaw*10)),-1800,1800)/10.f;
+            p.pitch=field(key+L"Pitch",int(roundf(p.pitch*10)),-850,850)/10.f;
+            p.width=field(key+L"Width",int(roundf(p.width*100)),20,2000)/100.f;
+            p.distance=field(key+L"Distance",int(roundf(p.distance*100)),20,2000)/100.f;
+        }
+    }
+    void button(Canvas& c,int id,int x,int y,int w,int h,const wstring& text,Color bgColor=light,
+        Color textColor=ink,bool enabled=true,bool field=false,bool drop=false,int size=14) {
+        bool over=enabled && hover==id;
+        if(enabled) hits.push_back({id,c.rect(x,y,w,h),text,field});
+        if(!enabled){bgColor=tone(0xF5F5F7,0x313237);textColor=tone(0x848892,0x9296A0);}
+        if(bgColor==teal)c.fade(x,y,w,h,9,over?0x3796FF:0x188BFF,over?0x1583FA:0x0673E9);
+        else if(bgColor==cardColor && !drop){
+            c.box(x,y+1,w,h,tone(0xD9DCE2,0x17171B),9);
+            c.box(x,y,w,h,over?tone(0xE9EDF4,0x42434A):cardColor,9);
+        }else c.box(x,y,w,h,over?tone(0xE5EAF1,0x44464F):bgColor,9);
+        if(drop){
+            c.label(x+8,y,w-42,h,text,size,textColor,500,DT_RIGHT);
+            c.symbol(Canvas::Picker,x+w-25,y+(h-15)/2,15,enabled?dim:textColor);
+        }else if(id==2){
+            c.label(x+12,y,w-42,h,text,size,textColor,500,DT_CENTER);
+            c.symbol(Canvas::Chevron,x+w-27,y+(h-14)/2,14,textColor);
+        }else if(id==startId || id==centerId || id==exportId || id==logId || id==applyId || id==recoverId){
+            auto glyph=id==startId?(running?Canvas::Stop:Canvas::Play):id==centerId?Canvas::Focus:
+                id==exportId?Canvas::Export:id==logId?Canvas::Folder:id==recoverId?Canvas::Arrangement:Canvas::Check;
+            auto length=i18n::tr(text).size();
+            c.symbol(glyph,x+std::max(6,(w-int(length)*(i18n::english()?7:size)-25)/2),y+(h-17)/2,17,textColor);
+            c.label(x+22,y,w-21,h,text,size,textColor,id==startId?600:400,DT_CENTER);
+        }else c.label(x+3,y,w-6,h,text,size,textColor,field?500:400,DT_CENTER);
+    }
+    #include "Panel.inl"
+    Hit hit(POINT p)const {
+        for(auto& b:hits)if(PtInRect(&b.rect,p))return b;
+        return {};
+    }
+    int menu(RECT pos,const vector<wstring>& options,int current,int disabled=-1){
+        theme::Popup popup(options,current,disabled,scale);
+        POINT pt{pos.left,pos.bottom};ClientToScreen(main,&pt);
+        return popup.show(main,pt)-1;
+    }
+    bool setValue(int id,double v){
+        if(!std::isfinite(v))return false;
+        if(id==fovId){
+            if(v<20||v>120)return false;
+            cfg.fov=float(round(v*10)/10);
+        }else{
+            int index=(id-resId)/10;
+            auto& p=cfg.plane[index];auto& d=cfg.mode[index];
+            switch(id-10*index){
+            case wideId:if(v<320||v>8192||v!=int(v))return false;if(d.width!=int(v))resetPositions();d.width=int(v);break;
+            case highId:if(v<200||v>8192||v!=int(v))return false;if(d.height!=int(v))resetPositions();d.height=int(v);break;
+            case yawId:if(abs(v)>180)return false;p.yaw=float(round(v*10)/10);break;
+            case pitchId:if(abs(v)>85)return false;p.pitch=float(round(v*10)/10);break;
+            case widthId:if(v<0.2||v>20)return false;p.width=float(round(v*100)/100);break;
+            case distId:if(v<0.2||v>20)return false;p.distance=float(round(v*100)/100);break;
+            default:return false;
+            }
+        }
+        message.clear();change();return true;
+    }
+    void finishEdit(bool apply){
+        if(!editor)return;
+        HWND e=editor;editor=nullptr;
+        if(apply){
+            wchar_t buf[64]{},*end=nullptr;
+            GetWindowTextW(e,buf,64);auto value=wcstod(buf,&end);
+            if(end==buf || *end || !setValue(editing,value)) {
+                int id=editing>=resId?resId+(editing-resId)%10:editing;
+                message=id==fovId?L"水平视场角范围为20°到120°。":id==yawId?L"左右角度范围为-180°到180°。":
+                    id==pitchId?L"上下角度范围为-85°到85°。":id>=widthId?L"屏幕宽度和观看距离范围为0.2到20米。":
+                    L"请输入320×200到8192×8192范围内的整数宽高。";
+            }
+        }
+        editing=0;
+        DestroyWindow(e);DeleteObject(editFont);editFont=nullptr;
+        invalidate();
+    }
+    static LRESULT CALLBACK editProc(HWND hwnd,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR ref){
+        auto& self=*(Console*)ref;
+        if(msg==WM_KEYDOWN && (w==VK_RETURN||w==VK_ESCAPE||w==VK_TAB)){
+            self.finishEdit(w!=VK_ESCAPE);SetFocus(self.main);return 0;
+        }
+        if(msg==WM_KILLFOCUS && self.editor==hwnd){self.finishEdit(true);return 0;}
+        return DefSubclassProc(hwnd,msg,w,l);
+    }
+    void beginEdit(Hit h){
+        auto r=h.rect; int height=int(25*scale);
+        editor=CreateWindowExW(0,L"EDIT",h.value.c_str(),WS_CHILD|WS_VISIBLE|ES_CENTER|ES_AUTOHSCROLL,
+            r.left+3,(r.bottom+r.top-height)/2,r.right-r.left-6,height,main,nullptr,module,nullptr);
+        if(!editor)return;
+        editing=h.id;
+        SetWindowSubclass(editor,editProc,1,(DWORD_PTR)this);
+        editFont=CreateFontW(-int(16*scale),0,0,0,500,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Microsoft YaHei UI");
+        SendMessageW(editor,WM_SETFONT,(WPARAM)editFont,TRUE);
+        SendMessageW(editor,EM_SETLIMITTEXT,10,0);
+        SetFocus(editor);SendMessageW(editor,EM_SETSEL,0,-1);
+    }
+    void exportLog(){
+        if(!journal.ready()){message=L"无法写入日志，请检查本地文件夹的权限和可用空间。";return;}
+        SYSTEMTIME t{};GetLocalTime(&t);
+        wchar_t name[4096]{};
+        swprintf_s(name,L"GT-Zone-%04d%02d%02d-%02d%02d%02d.csv",
+            t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);
+        OPENFILENAMEW ofn{sizeof(ofn)};
+        auto caption=i18n::tr(L"导出GT-Zone日志"),filter=i18n::tr(L"CSV日志文件 (*.csv)");
+        filter.push_back(0);filter+=L"*.csv";filter.push_back(0);
+        ofn.hwndOwner=main;ofn.lpstrTitle=caption.c_str();
+        ofn.lpstrFilter=filter.c_str();
+        ofn.lpstrDefExt=L"csv";ofn.lpstrFile=name;ofn.nMaxFile=std::size(name);
+        ofn.Flags=OFN_EXPLORER|OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST|OFN_OVERWRITEPROMPT;
+        if(!GetSaveFileNameW(&ofn)){
+            if(auto code=CommDlgExtendedError())message=fmt(L"无法打开保存窗口（%lu）。",code);
+            return;
+        }
+        timer();
+        DWORD code=journal.save(name);
+        if(code){
+            message=fmt(L"日志导出失败（%lu），请更换文件名或保存位置。",code);
+            journal.event("error",message);
+        }else{
+            journal.event("export",L"已导出日志");
+            exportedUntil=GetTickCount64()+3000;
+        }
+    }
+    void recenter(){
+        session.camera.recenter();warnFollow=false;
+        journal.event("recenter",L"重新居中");
+        nextSample=0;invalidate();
+    }
+    void panel(bool show){
+        if(exiting || ending)return;
+        if(!IsWindowEnabled(main)){
+            if(show)SetForegroundWindow(GetLastActivePopup(main));
+            return;
+        }
+        if(!show){
+            ShowWindow(main,SW_HIDE);
+            if(!view)return;
+            SetWindowPos(view,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
+            SetForegroundWindow(view);return;
+        }
+        minimizedToTray=false;
+        if(view && MonitorFromWindow(main,MONITOR_DEFAULTTONEAREST)==MonitorFromWindow(view,MONITOR_DEFAULTTONEAREST))
+            SetWindowPos(view,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        ShowWindow(main,SW_RESTORE);
+        SetWindowPos(main,HWND_NOTOPMOST,0,0,0,0,SWP_NOSIZE|SWP_NOMOVE|SWP_SHOWWINDOW);
+        SetForegroundWindow(main);
+    }
+    void quit(){
+        if(exiting)return;
+        if(askingClose){
+            quitAfterPrompt=true;
+            auto popup=GetLastActivePopup(main);
+            if(popup && popup!=main)PostMessageW(popup,WM_CLOSE,0,0);
+            return;
+        }
+        finishEdit(true);
+        exiting=true;
+        if(running)stop();
+        else DestroyWindow(main);
+    }
+    void closeConsole(){
+        if(exiting || askingClose || !IsWindowEnabled(main))return;
+        finishEdit(true);
+        auto action=closeAction;
+        if(action==CloseAction::Ask){
+            bool remember=false;
+            askingClose=true;
+            action=askClose(main,module,running,remember);
+            askingClose=false;
+            if(quitAfterPrompt){quit();return;}
+            if(action==CloseAction::Ask)return;
+            if(remember){closeAction=action;persist(true);invalidate();}
+        }
+        if(action==CloseAction::Exit){quit();return;}
+        minimizedToTray=true;
+        panel(false);
+        journal.event("console",L"最小化到任务栏通知区域");
+    }
+    bool canRecover()const{
+        return running && view && !stopping && !waiting && !dest.screens.empty();
+    }
+    void configureRouter(){
+        router.stop();
+        if(canRecover() && !router.start(view,dest.rect,dest.screens.front(),autoMove)){
+            message=L"自动移窗未完全启用，可点击“找回窗口”。";
+            journal.event("error",message);
+        }
+    }
+    void closeOutput() {
+        router.stop();windowNoticeUntil=0;
+        auto old=view;view=nullptr;dest={};
+        if(mirror){DestroyWindow(mirror);mirror=nullptr;}
+        if(old)DestroyWindow(old);
+        if(!minimizedToTray)panel(true);
+    }
+    HWND desktopWindow(HMONITOR monitor) {
+        MONITORINFO mi{sizeof(mi)};
+        if(!GetMonitorInfoW(monitor,&mi))return nullptr;
+        const auto a=mi.rcWork;
+        int width=std::min({1280L,(a.right-a.left)*3/4,(a.bottom-a.top)*16/12});
+        RECT r{0,0,width,width*9/16};
+        AdjustWindowRectExForDpi(&r,WS_OVERLAPPEDWINDOW,FALSE,0,GetDpiForWindow(main));
+        int w=r.right-r.left,h=r.bottom-r.top;
+        return CreateWindowExW(0,viewClass,L"GT-Zone",WS_OVERLAPPEDWINDOW,
+            (a.left+a.right-w)/2,(a.top+a.bottom-h)/2,w,h,nullptr,nullptr,module,this);
+    }
+    HWND openOutput(ViewRequest& request) {
+        if(stopping)return nullptr;
+        const auto& d=request.destination;
+        dest=d;
+        auto r=d.rect;
+        view=CreateWindowExW(WS_EX_TOPMOST,viewClass,L"GT-Zone",WS_POPUP,
+            r.left,r.top,r.right-r.left,r.bottom-r.top,nullptr,nullptr,module,this);
+        if(!view)return nullptr;
+        if(d.desktop){
+            mirror=desktopWindow(d.desktop);
+            if(!mirror){closeOutput();return nullptr;}
+            request.mirror=mirror;
+            BOOL enabled=theme::dark;
+            DwmSetWindowAttribute(mirror,DWMWA_USE_IMMERSIVE_DARK_MODE,&enabled,sizeof(enabled));
+            ShowWindow(mirror,SW_SHOWNOACTIVATE);
+        }
+        for(size_t i=0;i<d.screens.size();++i){
+            auto& s=d.screens[i];
+            journal.event("display",fmt(L"Windows回读%c屏 %d×%d %uHz (%ld,%ld)%s",'A'+int(i),s.width,s.height,s.hz,s.rect.left,s.rect.top,s.primary?L" 主屏":L""));
+        }
+        journal.event("display",fmt(L"GT输出 %ld×%ld %uHz",r.right-r.left,r.bottom-r.top,d.hz));
+        bool sameScreen=MonitorFromWindow(main,MONITOR_DEFAULTTONEAREST)==MonitorFromWindow(view,MONITOR_DEFAULTTONEAREST);
+        if(sameScreen)ShowWindow(main,SW_HIDE);
+        SetWindowPos(view,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_SHOWWINDOW);
+        if(d.desktop)journal.event("display",L"实屏同步GT视角");
+        configureRouter();
+        if(sameScreen)SetForegroundWindow(view);
+        return view;
+    }
+    void stop(){
+        if(running&&!stopping){
+            stopping=true;router.stop();session.stop();journal.event("stop",L"停止虚拟屏，移回窗口");invalidate();
+        }
+    }
+    void launch() {
+        if(running){stop();return;}
+        refreshTopology();
+        if(!hasGT || !session.imu.sample().liveGT()){
+            message=hasGT?L"等待GT姿态数据":L"请连接GT并启用独立显示。";
+            journal.event("error",message);return;
+        }
+        if(!layoutDraft.empty()){
+            applyLayout();
+            if(!layoutDraft.empty()){journal.event("error",message);return;}
+        }
+        if(cfg.mode[0].positioned && !layout::valid(physical,vector<DisplayRequest>(cfg.mode,cfg.mode+cfg.count()))){
+            resetPositions();
+            if(!hasGT || physical.size()!=1){
+                page=1;message=L"物理显示布局已变化，已恢复自动排列。确认后请重新启动。";
+                journal.event("error",message);return;
+            }
+        }
+        if(MessageBoxW(main,
+            i18n::tr(L"请确认GT已切换到2D和Follow（随行）模式。").c_str(),
+            i18n::tr(L"启动空间桌面").c_str(),MB_OKCANCEL|MB_ICONINFORMATION)!=IDOK)return;
+        persist(true);
+        message.clear();warnFollow=false;modeEvents=session.imu.sample().modeEvents;
+        running=true;stopping=false;
+        journal.event("start",fmt(L"%s · %d块虚拟屏 · %s",outputLabels[int(cfg.output)].c_str(),cfg.count(),gtNote.c_str()));
+        for(auto r:physical)journal.event("layout",fmt(L"%s %ld×%ld (%ld,%ld)",EqualRect(&r,&gtRect)?L"GT":L"原屏",
+            r.right-r.left,r.bottom-r.top,r.left,r.top));
+        auto plan=layoutModel();
+        for(int i=0;i<cfg.count();++i){
+            auto& s=plan[i];
+            journal.event("layout",fmt(L"计划%c屏 %d×%d %uHz (%d,%d)",'A'+i,s.width,s.height,s.hz,s.left,s.top));
+        }
+        nextSample=0;
+        session.start(main,cfg); diag=session.diagnostics();
+    }
+    void click(Hit b) {
+        if(!b.id)return;
+        message.clear();
+        if(b.edit){beginEdit(b);return;}
+        int id=b.id;
+        if(id>=1 && id<=7)page=id-1;
+        else if(id>=themeId && id<themeId+3){
+            appearance=Appearance(id-themeId);applyAppearance();persist(true);
+        }
+        else if(id==languageId){
+            int choice=menu(b.rect,languageLabels,int(language));
+            if(choice>=0){language=i18n::Language(choice);applyLanguage();persist(true);}
+        }
+        else if(id==homeId)openLink(homepageUrl);
+        else if(id==licenseId)openLink(L"https://github.com/Roylyl/GT-Zone/blob/HEAD/LICENSE");
+        else if(id==updateId)update.start();
+        else if(id==releaseId){auto state=update.status();openLink(state.url.empty()?releasesUrl:state.url);}
+        else if(id==autoUpdateId){
+            autoUpdates=!autoUpdates;checkAutomatically(GetTickCount64());
+            persist(true);
+        }
+        else if(id==paypalId)openLink(L"https://paypal.me/RoyRoylyl");
+        else if(id>=codeId && id<codeId+3)zoom=id-codeId;
+        else if(id==dismissId)zoom=-1;
+        else if(id==9)collapsed=!collapsed;
+        else if(id>=80&&id<84)selected=id-80;
+        else if(id==linkId)cfg.linkSpace=!cfg.linkSpace;
+        else if(id==autoMoveId){
+            autoMove=!autoMove;configureRouter();
+            journal.event("windows",autoMove?L"自动移到A屏已开启":L"自动移到A屏已关闭");
+        }
+        else if(id==recoverId && canRecover()){
+            windowNotice=router.recover()?L"正在找回窗口…":L"GT上没有可找回的窗口";
+            windowNoticeUntil=GetTickCount64()+2500;
+        }
+        else if(id==applyId)applyLayout();
+        else if(id==resetId){
+            layoutDraft.assign(cfg.mode,cfg.mode+cfg.count());
+            layout::automatic(physical,layoutDraft);
+        }
+        else if(id==closeActionId){
+            int choice=menu(b.rect,closeLabels,int(closeAction));
+            if(choice>=0){closeAction=CloseAction(choice);persist(true);}
+        }
+        else if(id==outId && !running){
+            refreshTopology();
+            int choice=menu(b.rect,outputLabels,int(cfg.output),hasDesktop?-1:1);
+            if(choice>=0)cfg.output=choice==1 && hasDesktop?OutputMode::Both:OutputMode::GT;
+        }else if(id==startId)launch();
+        else if(id==centerId)recenter();
+        else if(id==exportId)exportLog();
+        else if(id==logId){
+            auto folder=dataDirectory();
+            if(!folder.empty())ShellExecuteW(main,L"open",folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+        }
+        else if(id==twoId && !running){
+            int n=menu(b.rect,{L"1块虚拟屏",L"2块虚拟屏",L"3块虚拟屏",L"4块虚拟屏"},cfg.count()-1);
+            if(n>=0&&n+1!=cfg.count()){
+                cfg.number=n+1;resetPositions();selected=std::min(selected,n);
+                if(cfg.linkSpace)layout::sync(layoutModel(),cfg.plane);
+                page=1;
+            }
+        }
+        else if(id==axisId){
+            int choice=menu(b.rect,orders,cfg.axes.order);
+            if(choice>=0)cfg.axes.order=choice;
+        }else if(id>=flipId && id<flipId+3)cfg.axes.reverse[id-flipId]=!cfg.axes.reverse[id-flipId];
+        else if(id>=resId && id<80 && !running){
+            int i=(id-resId)/10;auto& d=cfg.mode[i];
+            if(id-10*i==refreshId){
+                vector<wstring> choices;
+                int current=-1;
+                for(auto rate:refreshRates){
+                    if(rate==d.hz)current=int(choices.size());
+                    choices.push_back(fmt(L"%uHz",rate));
+                }
+                int choice=menu(b.rect,choices,current);
+                if(choice>=0)d.hz=refreshRates[choice];
+            }else if(id-10*i==sideId) {
+                int choice=menu(b.rect,sides,int(d.side));
+                if(choice>=0)d.side=DisplaySide(choice);
+            }else{
+                int current=3;
+                for(int j=0;j<3;++j)if(presets[j][0]==d.width&&presets[j][1]==d.height)current=j;
+                int choice=menu(b.rect,{L"1920×1080",L"2560×1440",L"3840×2160",L"自定义宽高…"},current);
+                if(choice==3){
+                    for(auto& h:hits)if(h.id==wideId+i*10){beginEdit(h);break;}
+                }else if(choice>=0){
+                    if(d.width!=presets[choice][0]||d.height!=presets[choice][1])resetPositions();
+                    d.width=presets[choice][0];d.height=presets[choice][1];
+                }
+            }
+        }
+        change();
+    }
+    void timer(){
+        sample=session.imu.sample();
+        auto now=GetTickCount64();
+        checkAutomatically(now);
+        if(canRecover()){
+            auto count=router.tick();
+            if(count.moved || count.failed){
+                windowNotice=fmt(L"已移到A屏 %d个窗口",count.moved);
+                if(count.failed)windowNotice+=fmt(L"  ·  %d个未移回",count.failed);
+                windowNoticeUntil=now+3000;
+                journal.event("windows",windowNotice);
+            }
+        }
+        if(sample.modeEvents!=modeEvents){
+            modeEvents=sample.modeEvents;warnFollow=running;
+            journal.event("device",L"检测到眼镜空间键，请确认Follow模式");
+        }
+        angles=pose::angles(session.camera.read(sample,cfg.axes));
+        if(running)diag=session.diagnostics();
+        auto device=sample.device+L" · "+sample.interfaceName+L" · "+
+            (sample.tracking?L"已连接 "+std::to_wstring(sample.generation):sample.status);
+        if(device!=lastDevice){
+            journal.event("device",device);lastDevice=device;nextSample=0;
+        }
+        if(running && lastNote!=diag.note){
+            lastNote=diag.note;journal.event("status",lastNote);nextSample=0;
+        }
+        if(now>=nextSample){
+            journal.metrics(sample,angles,cfg,diag);
+            nextSample=now+(running?250:1000);
+        }
+        if(IsWindowVisible(main)&&!IsIconic(main))invalidate();
+    }
+    void sizeForDpi(UINT dpi,RECT area,int left=INT_MIN,int top=INT_MIN){
+        finishEdit(true);
+        scale=std::min({dpi/96.f,(area.right-area.left-12.f)/W,(area.bottom-area.top-60.f)/H});
+        RECT r{0,0,LONG(roundf(W*scale)),LONG(roundf(H*scale))};
+        AdjustWindowRectExForDpi(&r,(DWORD)GetWindowLongPtrW(main,GWL_STYLE),FALSE,0,dpi);
+        auto width=r.right-r.left,height=r.bottom-r.top;
+        if(left==INT_MIN)left=(area.left+area.right-width)/2;
+        if(top==INT_MIN)top=(area.top+area.bottom-height)/2;
+        SetWindowPos(main,nullptr,left,top,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
+    }
+
+    LRESULT dispatch(UINT msg, WPARAM w,LPARAM l){
+        if(tray.taskbarCreated && msg==tray.taskbarCreated){
+            if(!exiting)tray.add(main);
+            return 0;
+        }
+        switch(msg){
+        case WM_ERASEBKGND:return 1;
+        case WM_MEASUREITEM:
+            if(theme::Popup::measure((MEASUREITEMSTRUCT*)l))return TRUE;
+            break;
+        case WM_DRAWITEM:
+            if(theme::Popup::draw((DRAWITEMSTRUCT*)l))return TRUE;
+            break;
+        case WM_CTLCOLOREDIT:{
+            auto dc=(HDC)w;
+            SetTextColor(dc,rgb(ink));SetBkColor(dc,rgb(light));SetDCBrushColor(dc,rgb(light));
+            return (LRESULT)GetStockObject(DC_BRUSH);
+        }
+        case WM_SETTINGCHANGE:
+        case WM_THEMECHANGED:
+            if(appearance==Appearance::System)applyAppearance();
+            if(language==i18n::Language::System && msg==WM_SETTINGCHANGE)applyLanguage();
+            break;
+        case WM_PAINT:{
+            PAINTSTRUCT ps;auto dc=BeginPaint(main,&ps);RECT rc;GetClientRect(main,&rc);
+            HDC mem=CreateCompatibleDC(dc);auto bmp=CreateCompatibleBitmap(dc,rc.right,rc.bottom);
+            auto old=SelectObject(mem,bmp);paint(mem);
+            BitBlt(dc,0,0,rc.right,rc.bottom,mem,0,0,SRCCOPY);SelectObject(mem,old);
+            DeleteObject(bmp);DeleteDC(mem);EndPaint(main,&ps);return 0;
+        }
+        case WM_DPICHANGED:{
+            auto r=(RECT*)l;MONITORINFO mi{sizeof(mi)};
+            GetMonitorInfoW(MonitorFromRect(r,MONITOR_DEFAULTTONEAREST),&mi);
+            sizeForDpi(HIWORD(w),mi.rcWork,r->left,r->top);return 0;
+        }
+        case WM_DISPLAYCHANGE:
+            if(running)session.topologyChanged();
+            SetTimer(main,12,450,nullptr);return 0;
+        case WM_TIMER:
+            if(w==refresh)timer();
+            else if(w==Tray::retry && !exiting)tray.add(main);
+            else if(w==12){KillTimer(main,12);refreshTopology();invalidate();}
+            return 0;
+        case WM_MOUSEMOVE:{
+            if(moving>=0){mouse={GET_X_LPARAM(l),GET_Y_LPARAM(l)};invalidate();return 0;}
+            if(slider){setSlider({GET_X_LPARAM(l),GET_Y_LPARAM(l)});return 0;}
+            int id=hit({GET_X_LPARAM(l),GET_Y_LPARAM(l)}).id;
+            if(hover!=id){hover=id;invalidate();}
+            TRACKMOUSEEVENT t{sizeof(t),TME_LEAVE,main,0};TrackMouseEvent(&t);
+            return 0;
+        }
+        case WM_MOUSELEAVE:hover=0;invalidate();return 0;
+        case WM_SETCURSOR:
+            if(LOWORD(l)==HTCLIENT){
+                POINT pt{};GetCursorPos(&pt);ScreenToClient(main,&pt);
+                auto h=hit(pt);
+                SetCursor(LoadCursorW(nullptr,h.edit?IDC_IBEAM:h.id?IDC_HAND:IDC_ARROW));return TRUE;
+            }break;
+        case WM_MOUSEWHEEL:{
+            POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)};ScreenToClient(main,&p);
+            auto b=hit(p);
+            if(!editor && b.edit && b.id%10!=2 && b.id%10!=3){
+                double inc=b.id!=fovId&&b.id%10>=6?.05:1;
+                setValue(b.id,_wtof(b.value.c_str())+inc*GET_WHEEL_DELTA_WPARAM(w)/120.);
+            }return 0;
+        }
+        case WM_LBUTTONDOWN:{
+            auto b=hit({GET_X_LPARAM(l),GET_Y_LPARAM(l)});
+            finishEdit(true);SetFocus(main);
+            POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)};
+            if(b.id>=100){startDrag(b.id-100,p);return 0;}
+            if(b.id==90 || b.id==91){slider=b.id;SetCapture(main);setSlider(p);return 0;}
+            click(b);invalidate();return 0;
+        }
+        case WM_LBUTTONUP:
+            if(moving>=0)endDrag({GET_X_LPARAM(l),GET_Y_LPARAM(l)});
+            if(slider){slider=0;ReleaseCapture();}
+            return 0;
+        case WM_CAPTURECHANGED:moving=-1;slider=0;invalidate();return 0;
+        case arranged:
+            waiting=false;
+            if(w && layoutDraft.size()==cfg.count()){
+                std::copy(layoutDraft.begin(),layoutDraft.end(),cfg.mode);
+                if(cfg.linkSpace)layout::sync(layoutDraft,cfg.plane);
+                layoutDraft.clear();message.clear();change();persist(true);
+                journal.event("layout",L"已应用新排列");
+            }else{message=*(wstring*)l;journal.event("error",message);layoutDraft.clear();invalidate();}
+            return 0;
+        case showConsole:panel(true);return 0;
+        case Tray::callback:
+            switch(tray.command(w,l)){
+                case Tray::Open:panel(true);break;
+                case Tray::Exit:quit();break;
+                default:break;
+            }
+            return 0;
+        case exitConsole:
+            // The updater can reach a hidden console without a close prompt.
+            quit();return 1;
+        case WM_HOTKEY:
+            if(w==1)recenter();
+            if(w==2){
+                bool show=!IsWindowVisible(main) || IsIconic(main);
+                if(IsWindowEnabled(main)){
+                    panel(show);
+                    journal.event("console",show?L"显示控制台":L"隐藏控制台");
+                }
+            }
+            if(w==3)stop();
+            return 0;
+        case WM_KEYDOWN:
+            if(w==VK_ESCAPE && zoom>=0){zoom=-1;invalidate();}
+            else if(w==VK_ESCAPE && running)stop();
+            return 0;
+        case openView:return (LRESULT)openOutput(*(ViewRequest*)l);
+        case closeView:closeOutput();return 0;
+        case finished:
+            session.join();running=stopping=waiting=false;layoutDraft.clear();diag=session.diagnostics();refreshTopology();
+            journal.event(w?"error":"finish",diag.note);
+            lastNote.clear();nextSample=0;
+            if(w)message=diag.note;
+            if(w&&!ending&&!exiting){panel(true);MessageBoxW(main,i18n::tr(message).c_str(),consoleTitle().c_str(),MB_ICONWARNING);}
+            if(exiting)DestroyWindow(main);
+            else if(!minimizedToTray && !ending){
+                if(!IsWindowVisible(main))ShowWindow(main,SW_SHOW);
+                SetWindowPos(main,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE);
+                invalidate();
+            }
+            return 0;
+        case WM_QUERYENDSESSION:{
+            ending=true;
+            if(running)stop();
+            const auto until=GetTickCount64()+3500;
+            while(running && GetTickCount64()<until){
+                MSG m{};
+                while(PeekMessageW(&m,main,finished,finished,PM_REMOVE))DispatchMessageW(&m);
+                if(running)MsgWaitForMultipleObjects(0,nullptr,FALSE,30,QS_SENDMESSAGE|QS_POSTMESSAGE);
+            }
+            return TRUE;
+        }
+        case WM_ENDSESSION:ending=w!=0;return 0;
+        case WM_CLOSE:
+            closeConsole();return 0;
+        case WM_DESTROY:
+            tray.remove();
+            router.stop();
+            persist(true);
+            journal.event("app",L"退出GT-Zone");
+            hotkeys.release();
+            session.imu.stop();PostQuitMessage(0);return 0;
+        }
+        return DefWindowProcW(main,msg,w,l);
+    }
+    static LRESULT CALLBACK window(HWND h,UINT msg,WPARAM w,LPARAM l){
+        auto self=(Console*)GetWindowLongPtrW(h,GWLP_USERDATA);
+        if(msg==WM_NCCREATE){
+            self=(Console*)((CREATESTRUCTW*)l)->lpCreateParams;
+            SetWindowLongPtrW(h,GWLP_USERDATA,(LONG_PTR)self);self->main=h;
+        }
+        return self?self->dispatch(msg,w,l):DefWindowProcW(h,msg,w,l);
+    }
+    static LRESULT CALLBACK output(HWND h,UINT msg,WPARAM w,LPARAM l){
+        auto self=(Console*)GetWindowLongPtrW(h,GWLP_USERDATA);
+        if(msg==WM_NCCREATE){
+            self=(Console*)((CREATESTRUCTW*)l)->lpCreateParams;
+            SetWindowLongPtrW(h,GWLP_USERDATA,(LONG_PTR)self);
+        }
+        if(!self)return DefWindowProcW(h,msg,w,l);
+        switch(msg){
+        case WM_ERASEBKGND:return 1;
+        case WM_CLOSE:self->stop();return 0;
+        case WM_KEYDOWN:
+            if(w==VK_ESCAPE)self->stop();
+            return 0;
+        case WM_RBUTTONUP:self->panel(true);return 0;
+        case WM_SETCURSOR:
+            if(LOWORD(l)==HTCLIENT && h==self->view && !IsWindowVisible(self->main)){
+                SetCursor(nullptr);return TRUE;
+            }break;
+        }
+        return DefWindowProcW(h,msg,w,l);
+    }
+    int run() {
+        WNDCLASSW wc{};wc.lpfnWndProc=window;wc.hInstance=module;wc.lpszClassName=mainClass;
+        wc.hIcon=LoadIconW(module,MAKEINTRESOURCEW(1));wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+        RegisterClassW(&wc);wc.lpszClassName=viewClass;wc.lpfnWndProc=output;wc.hbrBackground=(HBRUSH)GetStockObject(BLACK_BRUSH);RegisterClassW(&wc);
+        refreshTopology();
+        auto folder=dataDirectory();
+        journal.start(folder);
+        if(!folder.empty())ini=folder+L"\\settings.ini";
+        persist(false);
+        i18n::set(language);
+        theme::apply(appearance);
+        if(!hasDesktop)cfg.output=OutputMode::GT;
+        if(!CreateWindowExW(0,mainClass,consoleTitle().c_str(),WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN,
+            CW_USEDEFAULT,CW_USEDEFAULT,W,H,nullptr,nullptr,module,this)) return 2;
+        MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(MonitorFromWindow(main,MONITOR_DEFAULTTOPRIMARY),&mi);
+        sizeForDpi(GetDpiForWindow(main),mi.rcWork);
+        tray.add(main);
+        applyAppearance();
+        checkAutomatically(GetTickCount64());
+        mapped=hotkeys.bind(main,journal);
+        session.imu.setTuning(cfg.prediction,cfg.stability);session.imu.start();
+        SetTimer(main,refresh,100,nullptr);ShowWindow(main,SW_SHOW);
+        if(!IsWindowVisible(main))ShowWindow(main,SW_SHOW);
+        UpdateWindow(main);
+        MSG m{};while(GetMessageW(&m,nullptr,0,0)>0){TranslateMessage(&m);DispatchMessageW(&m);}
+        return int(m.wParam);
+    }
+};
+}
+int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
+    HANDLE singleton=CreateMutexW(nullptr,FALSE,L"Local\\GT-Zone.Desktop.Console");
+    if(GetLastError()==ERROR_ALREADY_EXISTS){
+        if(auto h=FindWindowW(mainClass,nullptr)){PostMessageW(h,showConsole,0,0);}
+        if(singleton)CloseHandle(singleton);return 0;
+    }
+    winrt::init_apartment(winrt::apartment_type::single_threaded);
+    Gdiplus::GdiplusStartupInput input;ULONG_PTR token{};
+    Gdiplus::GdiplusStartup(&token,&input,nullptr);
+    int result=Console().run();
+    Gdiplus::GdiplusShutdown(token);winrt::uninit_apartment();
+    if(singleton)CloseHandle(singleton);return result;
+}

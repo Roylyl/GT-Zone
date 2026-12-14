@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="GT-Zone">
+  <defs>
+    <!-- The two solid lens shapes also cut the openings in the pale blue frame. -->
+    <path id="lenses" d="M61 77C50 77 46 81 48 93L55 135C57 146 61 149 72 149H96C107 149 108 142 114 135S121 126 121 115V91C121 81 116 77 107 77Z M195 77C206 77 210 81 208 93L201 135C199 146 195 149 184 149H160C149 149 148 142 142 135S135 126 135 115V91C135 81 140 77 149 77Z"/>
+    <mask id="frame"><rect width="256" height="256" fill="#fff"/><use href="#lenses" fill="#000"/></mask>
+    <path id="bezel" mask="url(#frame)" d="M57 63C84 61 172 61 199 63C216 64 225 74 222 92L215 137C212 156 203 163 186 163H158C144 163 140 155 135 146C131 139 125 139 121 146C116 155 112 163 98 163H70C53 163 44 156 41 137L34 92C31 74 40 64 57 63Z"/>
+    <path id="stand" d="M83 180H173M128 180V201M100 201H156" stroke-width="12" stroke-linecap="round"/>
+  </defs>
+  <rect width="256" height="256" rx="58" fill="#0C111B"/>
+  <use href="#lenses" fill="#101C30"/>
+  <use href="#bezel" fill="#A6C8FF"/>
+  <path stroke="#F4F8FF" fill="none" stroke-width="10.5" stroke-linejoin="round" stroke-linecap="round" d="M98.86 96.8A20 20.5 0 1 0 102.38 124.26L103 124V114H89M152 94H190M171 94V133"/>
+  <use href="#stand" stroke="#A6C8FF"/>
+</svg>

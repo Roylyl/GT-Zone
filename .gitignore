@@ -1,0 +1,89 @@
+# build.ps1、NSIS和本地发布目录
+/bin/
+/obj/
+/dist/
+/build/
+/out/
+/x64/
+/Debug/
+/Release/
+
+# 自定义输出目录、解压后的便携版和安装程序
+GT-Zone.exe
+Uninstall GT-Zone.exe
+GT-Zone.lnk
+GT-Zone-*-Setup-*.exe
+GT-Zone-*-win-x64.zip
+GT-Zone-*-source.zip
+GT-Zone-*-win-x64/
+GT-Zone-Installer-Test.exe
+/Uninstall-Test.exe
+
+# MSVC和Windows SDK中间文件
+*.obj
+*.res
+*.pdb
+*.ilk
+*.ipdb
+*.iobj
+*.pch
+*.idb
+*.exp
+*.tlog
+*.lastbuildstate
+*.VC.db
+*.VC.opendb
+
+# 本机设置、诊断导出和传感器采样
+/settings.ini
+GT-Zone.csv
+GT-Zone.previous.csv
+GT-Zone-????????-??????.csv
+ObservedGT.bin
+*.log
+*.dmp
+*.mdmp
+*.etl
+*.pcap
+*.pcapng
+
+# 本地环境和签名密钥，保留配置示例
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.pfx
+*.p12
+*.key
+*.pem
+
+# 本机验收记录和预览图
+/README.preview.html
+/docs/icon-preview.png
+/docs/*-acceptance.txt
+/docs/验收记录.md
+codex-clipboard-*
+
+# 编辑器和本机协作配置
+/.vs/
+/.idea/
+/.vscode/
+/.codex/
+/.claude/
+/AGENTS.md
+AGENTS.local.md
+CLAUDE.local.md
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# 系统和临时文件
+*.bak
+*.tmp
+*.swp
+*~
+Thumbs.db
+Desktop.ini
+.DS_Store
