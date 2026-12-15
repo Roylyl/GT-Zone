@@ -96,7 +96,7 @@ public:
         using namespace Gdiplus;
         Graphics g(dc);g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.TranslateTransform(x*sc,y*sc);g.ScaleTransform(size*sc/24.f,size*sc/24.f);
-        Pen pen(rgba(color),id==Picker?2.25f:id==Chevron?2.8f:id<=Info?1.65f:1.85f);
+        Pen pen(rgba(color),id==Picker?2.25f:id==Chevron?2.8f:id<=Heart?1.65f:1.85f);
         pen.SetLineJoin(LineJoinRound);pen.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
         SolidBrush brush(rgba(color));
         auto l=[&](int x1,int y1,int x2,int y2){g.DrawLine(&pen,x1,y1,x2,y2);};
@@ -111,10 +111,14 @@ public:
         case Arrangement:
             line({{6,14},{4,14},{2,12},{2,6},{4,4},{13,4},{15,6},{15,7}});
             rr(8,10,14,10,2);break;
-        case Tracking:case Focus:
+        case Tracking:
+            g.DrawEllipse(&pen,2,9,9,9);g.DrawEllipse(&pen,13,9,9,9);
+            g.DrawBezier(&pen,10,12,11,10,13,10,14,12);
+            line({{2,13},{4,5},{7,5}});line({{22,13},{20,5},{17,5}});break;
+        case Focus:
             g.DrawEllipse(&pen,4,4,16,16);g.DrawEllipse(&pen,10,10,4,4);
             l(12,1,12,6);l(12,18,12,23);l(1,12,6,12);l(18,12,23,12);break;
-        case Activity:line({{1,12},{6,12},{9,4},{14,20},{17,12},{23,12}});break;
+        case Activity:rr(2,2,20,20,4);line({{5,12},{8,12},{10,7},{14,17},{16,12},{19,12}});break;
         case Gear:{
             PointF points[32];
             for(int i=0;i<32;++i){
@@ -149,6 +153,27 @@ public:
         case Play:{Point ps[]={{6,3},{21,12},{6,21}};g.FillPolygon(&brush,ps,3);break;}
         case Stop:g.FillRectangle(&brush,5,5,14,14);break;
         case Check:line({{4,12},{9,17},{20,6}});break;
+        }
+    }
+    void attitude(int x,int y,float tilt,bool field) {
+        using namespace Gdiplus;
+        Graphics g(dc);g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.TranslateTransform(x*sc,y*sc);g.ScaleTransform(sc,sc);
+        Pen rim(rgba(border),2.f),accent(rgba(teal),2.6f);
+        accent.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+        g.DrawEllipse(&rim,-48,-48,96,96);
+        if(field){
+            g.RotateTransform(tilt);
+            g.DrawEllipse(&accent,-42,-17,84,34);
+            g.RotateTransform(60.f);g.DrawEllipse(&accent,-42,-17,84,34);
+            g.RotateTransform(60.f);g.DrawEllipse(&accent,-42,-17,84,34);
+        }else{
+            g.DrawLine(&rim,-44,0,44,0);
+            g.RotateTransform(tilt);
+            g.DrawLine(&accent,-35,-10,35,-10);
+            g.DrawBezier(&accent,-34,-10,-34,18,-10,19,-5,1);
+            g.DrawBezier(&accent,34,-10,34,18,10,19,5,1);
+            g.DrawArc(&accent,-6,-3,12,10,180,180);
         }
     }
     void sidebarIcon(int index,int x,int y){

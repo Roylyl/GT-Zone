@@ -1,4 +1,33 @@
+    const wchar_t* calibrationHint() const {
+        auto step=sample.calibration.step;
+        bool connected=sample.liveGT();
+        const wchar_t* hint=L"将眼镜平放在稳固的桌面上";
+        switch(step){
+            case CalStep::Bias:hint=L"保持眼镜静止，移动会重新计时";break;
+            case CalStep::Wear:hint=L"戴上眼镜，坐直并平视前方";break;
+            case CalStep::Neutral:hint=L"保持平视，头部静止";break;
+            case CalStep::Nod:hint=L"缓慢低头约15°";break;
+            case CalStep::Return:hint=L"回到平视位置，保持静止";break;
+            case CalStep::Review:hint=L"可以保存，也可以继续校准磁力计";break;
+            case CalStep::Field:hint=L"远离磁吸设备，缓慢左右转头、点头和左右歪头";break;
+            case CalStep::RetryField:hint=L"磁场不稳或转动范围不足，请重试";break;
+            case CalStep::Failed:hint=L"动作偏差过大，请重新校准";break;
+            default:if(running)hint=L"请先停止空间桌面";else if(!connected)hint=L"等待设备连接";break;
+        }
+        return hint;
+    }
 // Layout, hit testing and data binding for the native settings pages.
+    static const wchar_t* magLabel(const ImuSample& s){
+        if(!s.magFresh)return L"无有效磁场数据";
+        switch(s.magState){
+            case mag::Status::Tracking:return L"修正中";
+            case mag::Status::Disturbed:return L"磁场干扰，已回退六轴";
+            case mag::Status::Unavailable:return L"无有效磁场数据";
+            case mag::Status::Uncalibrated:return L"未校准";
+            case mag::Status::Acquiring:return L"等待磁场稳定";
+            default:return L"关闭";
+        }
+    }
     vector<DisplayRequest> layoutModel()const{
         if(!layoutDraft.empty())return layoutDraft;
         vector<DisplayRequest> ds(cfg.mode,cfg.mode+cfg.count());
@@ -180,12 +209,19 @@
             line(552);row(553,L"刷新率");
             button(c,refreshId+k,x+592,560,118,35,applied?rate:fmt(L"%uHz",d.hz),light,ink,!running,false,true);
         }else if(page==2){
-            heading(73,L"响应与稳定性");
+            const wchar_t* sub[]={L"响应与稳定性",L"轴向校正",L"传感器校准"};
+            for(int i=0;i<3;++i)button(c,Response+i,x+w-478+160*i,20,154,35,sub[i],
+                trackingPage==i?green:light,trackingPage==i?teal:ink);
+            if(trackingPage==0){
+            heading(73,L"基础设置");
             card(104,171);
             for(int i=0;i<2;++i){
                 int y=105+i*59;
                 c.label(x+16,y,200,58,i?L"静止稳像强度":L"运动预测",14);
                 int a=490+ox,n=i?cfg.stability:cfg.prediction;
+                if(i && tracking.reading){
+                    c.label(x+240,y,w-257,58,L"由阅读防抖接管",14,dim,400,DT_RIGHT);line(y+58);continue;
+                }
                 int pos=int(346.f*n/(i?100:15));
                 c.box(a,y+27,346,4,border,2);
                 if(pos>3)c.box(a,y+27,pos,4,teal,2);
@@ -197,21 +233,126 @@
             }
             row(224,L"水平视场角(°)");
             button(c,fovId,x+w-134,231,118,35,fmt(L"%.1f",cfg.fov),light,ink,true,true);
-            heading(308,L"轴向校正");
-            card(339,201);
-            row(340,L"轴顺序");option(axisId,340,orders[cfg.axes.order]);line(390);
+            heading(286,L"实验性功能");
+            card(316,301);
+            row(317,L"阅读防抖");
+            const wchar_t* levels[]={L"关闭",L"低",L"中",L"高",L"极强"};
+            for(int i=0;i<5;i++)button(c,ReadOff+i,x+w-426+i*83,325,78,33,levels[i],
+                tracking.reading==i?teal:light,tracking.reading==i?white:ink);
+            line(366);row(367,L"阅读保持",tracking.reading?L"":L"先开启阅读防抖");
+            if(tracking.reading)toggle(Hold,367,!tracking.disableHold);
+            line(416);row(417,L"自适应运动预测");toggle(Predict,417,tracking.adaptivePrediction);
+            line(466);row(467,L"静止零偏修正");toggle(Refine,467,tracking.refineBias);
+            line(516);row(517,L"渲染前取姿态");toggle(Late,517,cfg.latePose);
+            line(566);row(567,L"磁力计防漂移");
+            if(tracking.field.valid())toggle(Magnetic,567,tracking.magnetic);
+            else button(c,Wizard,x+w-181,574,165,34,L"前往校准",green,teal);
+            }else if(trackingPage==1){
+            heading(73,L"轴向校正");
+            card(104,201);
+            row(105,L"轴顺序");option(axisId,105,orders[cfg.axes.order]);line(155);
             float a[]={angles.yaw,angles.pitch,angles.roll};
             const wchar_t* axes[]={L"偏航 · 向右转头",L"俯仰 · 抬头",L"侧倾 · 向右倾斜"};
             for(int i=0;i<3;++i){
-                int y=392+i*49;
+                int y=157+i*49;
                 c.label(x+16,y,240,49,axes[i],14);
                 c.label(x+275,y,146,49,fmt(L"%+.2f°",a[i]),16,teal,500,DT_RIGHT,true);
                 c.label(x+w-206,y,127,49,L"反向",14,dim,400,DT_RIGHT);
                 toggle(flipId+i,y,cfg.axes.reverse[i]);
                 if(i<2)line(y+48);
             }
+            heading(333,L"佩戴姿态");
+            card(364,180);
+            c.attitude(x+w/2,435,angles.roll,false);
+            c.label(x+8,494,w-16,32,fmt(L"%+.1f°     %+.1f°     %+.1f°",angles.yaw,angles.pitch,angles.roll),16,teal,500,DT_CENTER);
+            }else{
+                const auto& v=sample.calibration;
+                auto step=v.step;
+                bool idle=step==CalStep::Idle,review=step==CalStep::Review;
+                bool magnetic=step==CalStep::Field || step==CalStep::RetryField;
+                auto& data=idle?static_cast<const SensorProfile&>(tracking):v.draft;
+                const wchar_t* phases[]={L"陀螺仪",L"佩戴姿态",L"磁力计（可选）"};
+                int stage=idle || step==CalStep::Bias?0:magnetic || review?2:1;
+                for(int i=0;i<3;i++){
+                    int left=x+i*w/3;
+                    c.box(left+9,80,25,25,stage==i?teal:light,13);
+                    c.label(left+9,80,25,25,std::to_wstring(i+1),13,stage==i?white:dim,600,DT_CENTER);
+                    c.label(left+43,78,w/3-48,29,phases[i],14,stage==i?ink:dim,500);
+                }
+                card(124,299);
+                c.attitude(x+w/2,193,magnetic?v.seconds*20:step==CalStep::Return || step==CalStep::Nod?v.angle:0,magnetic);
+                auto hint=calibrationHint();
+                c.label(x+10,253,w-20,34,hint,16,ink,600,DT_CENTER);
+                bool movingStep=step==CalStep::Bias || step==CalStep::Neutral ||
+                    step==CalStep::Nod || step==CalStep::Return || step==CalStep::Field;
+                if(movingStep){
+                    int length=w-212;
+                    c.box(x+58,312,length,6,border,3);
+                    int progress=int(length*v.progress);
+                    if(progress>3)c.box(x+58,312,progress,6,teal,3);
+                    auto amount=step==CalStep::Nod || step==CalStep::Return?fmt(L"%.1f°",v.angle):
+                        magnetic?fmt(L"%.1fs",v.seconds):fmt(L"%.0f%%",v.progress*100);
+                    c.label(x+w-145,297,102,35,amount,14,dim,500,DT_CENTER);
+                }else if(review || idle){
+                    c.label(x+16,292,w-32,30,data.valid()?fmt(L"校准质量 %.0f%%",data.quality*100):L"未校准",14,teal,500,DT_CENTER);
+                }
+                int right=x+w-180;
+                auto action=[&](int id,int left,const wchar_t* title,bool enabled=true,bool primary=true){
+                    button(c,id,left,361,158,38,title,primary?teal:light,primary?white:ink,enabled);
+                };
+                if(idle){
+                    action(CalStart,right,data.valid()?L"重新校准":L"开始校准",connected&&!running);
+                    if(data.valid())action(CalReset,x+22,L"恢复默认值",true,false);
+                }else{
+                    action(CalCancel,x+22,L"取消",true,false);
+                    if(step==CalStep::Wear)action(CalWear,right,L"准备好了");
+                    if(step==CalStep::Failed)action(CalStart,right,L"重新校准");
+                    if(review || magnetic){
+                        bool fit=step==CalStep::Field;
+                        action(review?CalMag:CalSkip,right-178,review?L"校准磁力计":L"跳过",!review||sample.magFresh,false);
+                        action(review?CalSave:fit?CalFinish:CalMag,right,review?L"保存校准":fit?L"完成采集":L"重试",
+                            review || (sample.magFresh && (!fit || v.progress>=1.f)));
+                    }
+                }
+                card(445,153);
+                row(446,L"陀螺仪零偏",data.quality?fmt(L"%+.3f   %+.3f   %+.3f °/s",data.gyroBias.x,data.gyroBias.y,data.gyroBias.z):L"—");
+                line(496);row(497,L"佩戴姿态",idle && data.valid()?L"":review?L"已校准":L"—");
+                if(idle && data.valid()){
+                    toggle(MountOn,497,tracking.savedMount);
+                    button(c,BiasOn,x+200,454,145,33,tracking.savedBias?L"已使用":L"使用零偏",tracking.savedBias?green:light,teal);
+                }
+                line(547);row(548,L"磁场校准",data.field.valid()?fmt(L"%.0f%%",data.field.quality*100):
+                    sample.magFresh?L"未校准":L"无有效磁场数据");
+            }
         }else if(page==3){
+            button(c,Overview,x+w-459,20,132,35,L"设备与画面",diagPage?light:green,diagPage?ink:teal);
+            button(c,Timing,x+w-321,20,171,35,L"追踪与延迟",diagPage?green:light,diagPage?teal:ink);
             button(c,logId,x+w-144,20,144,35,L"打开记录文件夹",light,teal);
+            if(diagPage){
+                heading(73,L"传感器");card(103,251);
+                auto fieldName=magLabel(sample);
+                row(104,L"校准质量",tracking.valid()?fmt(L"%.0f%%   ·   RMS %.3f°/s",tracking.quality*100,tracking.noise):L"未校准");
+                line(153);row(154,L"磁力计",i18n::tr(fieldName)+fmt(L"   ·   %.1fHz",sample.magHz),
+                    sample.magState==mag::Status::Disturbed?red:dim);
+                line(203);const auto m=sample.magRaw;
+                row(204,L"磁场XYZ",sample.magFresh?fmt(L"%+.2f    %+.2f    %+.2f µT",m.x,m.y,m.z):L"—");
+                line(253);row(254,L"航向偏差/累计修正",sample.magState==mag::Status::Tracking?
+                    fmt(L"%+.3f°   /   %+.3f°",sample.magError,sample.magCorrection):fmt(L"—   /   %+.3f°",sample.magCorrection));
+                line(303);row(304,L"阅读保持/预测/融合",connected?i18n::tr(sample.hold?L"保持中":L"跟随")+
+                    fmt(L"   /   %.2fms   /   %.1fµs",sample.leadMs,sample.fusionUs):L"—");
+                heading(373,L"软件耗时（ms）");card(404,212);
+                const wchar_t* columns[]={L"P50",L"P95",L"P99"};
+                for(int i=0;i<3;++i)c.label(x+w-397+i*130,405,110,36,columns[i],13,dim,500,DT_RIGHT);
+                c.label(x+16,405,250,36,fmt(L"跳过提交 %u帧",r.skipped),13,dim);
+                const wchar_t* names[]={L"HID收包至Present",L"Present调用",L"帧等待",L"WGC取帧与提交复制",L"提交间隔"};
+                LatencySummary values[]={diag.submitMs,diag.presentMs,diag.waitMs,diag.captureMs,diag.intervalMs};
+                for(int i=0;i<5;++i){
+                    auto& t=values[i];int top=442+34*i;
+                    line(top);c.label(x+16,top,282,34,names[i],14);
+                    double ms[]={t.p50,t.p95,t.p99};
+                    for(int j=0;j<3;++j)c.label(x+w-397+130*j,top,110,34,t.count?fmt(L"%.3f",ms[j]):L"—",14,teal,500,DT_RIGHT,true);
+                }
+            }else{
             heading(72,L"USB与姿态");
             card(101,213);
             row(102,L"设备ID与固件",sample.device);line(151);
@@ -241,9 +382,10 @@
                 wstring(r.waitable?L"低延迟队列":L"常规队列");
             row(519,L"GT输出",diag.live?fmt(L"%d×%d%s  ·  渲染 %.1ffps  ·  %s",r.outputWidth,r.outputHeight,outputHz.c_str(),r.fps,extra.c_str()):L"等待启动",teal);line(568);
             row(568,L"姿态状态",fmt(L"%s   ·   %llu包   ·   %s",sample.status.c_str(),sample.packets,sample.biasCalibrated?L"零偏已校准":L"等待静止"));
+            }
         }else if(page==4){
             heading(73,L"显示设置");
-            card(104,253);
+            card(104,304);
             const wchar_t* names[]={L"跟随系统",L"浅色模式",L"深色模式"};
             for(int i=0;i<3;++i){
                 int a=x+w*(2*i+1)/6-88;
@@ -258,13 +400,16 @@
             }
             line(289);
             row(298,L"语言");option(languageId,298,languageLabels[int(language)]);
-            heading(392,L"控制台设置");
-            card(423,63);
-            row(430,L"关闭控制台时");option(closeActionId,430,closeLabels[int(closeAction)]);
+            line(347);row(348,L"GT优先渲染");
+            if(!running)toggle(priorityId,348,cfg.prioritizeGT);
+            else c.switchControl(x+w-54,362,cfg.prioritizeGT);
+            heading(442,L"控制台设置");
+            card(473,63);
+            row(480,L"关闭控制台时");option(closeActionId,480,closeLabels[int(closeAction)]);
         }else if(page==5){
             heading(73,L"关于GT-Zone");
             card(104,199);
-            row(105,L"版本",L"1.0.0");line(154);
+            row(105,L"版本",L"1.1.0");line(154);
             row(155,L"运行架构",L"x64");line(204);
             auto link=[&](int id,int y,const wchar_t* key,const wchar_t* value){
                 row(y,key);
@@ -323,7 +468,7 @@
             }
         }else c.label(x,H-52,408,38,L"快捷键冲突，可在输出窗口按Esc停止",12,red);
         button(c,centerId,x+416,H-51,117,37,L"重新居中",cardColor,ink);
-        button(c,startId,x+547,H-52,181,39,running?L"停止虚拟屏":L"启动空间桌面",running?rose:teal,running?red:white,!stopping && (running || (hasGT && connected)));
+        button(c,startId,x+547,H-52,181,39,running?L"停止虚拟屏":L"启动空间桌面",running?rose:teal,running?red:white,!stopping && (running || (hasGT && connected && sample.calibration.step==CalStep::Idle)));
         if(zoom>=0){
             hits.clear();hits.push_back({dismissId,c.rect(0,0,W,H),{},false});
             c.shade(W,H);

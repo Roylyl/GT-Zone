@@ -153,7 +153,11 @@ function Invoke-GTZoneTestWizard([string]$Language,[switch]$Uninstall) {
     }
 }
 
+$winuiFiles = @('Microsoft.WindowsAppRuntime.Bootstrap.dll','WindowsAppSDK.txt') | ForEach-Object { Join-Path $root "app\$_" }
 function Test-GTZoneInstallation {
+    foreach ($dependency in $winuiFiles) {
+        if (!(Test-Path -LiteralPath $dependency -PathType Leaf)) { throw "缺少WinUI组件 $dependency" }
+    }
     Start-Sleep -Milliseconds 350
     if (Get-Process -Name 'GT-Zone' -ErrorAction SilentlyContinue | Where-Object Path -eq $app) {
         throw '完成页未经勾选就启动了GT-Zone。'
@@ -186,7 +190,7 @@ for ($i=0; $i -lt $languages.Count; $i++) {
         Invoke-GTZoneTestWizard $languages[$i]
         Test-GTZoneInstallation
         Invoke-GTZoneTestWizard $languages[($i+1)%$languages.Count] -Uninstall
-        $remaining = @($links + @($app,$uninstaller) | Where-Object { Test-Path -LiteralPath $_ })
+        $remaining = @($links + $winuiFiles + @($app,$uninstaller) | Where-Object { Test-Path -LiteralPath $_ })
         if ($remaining.Count) { throw "隔离卸载有残留 $remaining" }
         Write-Output '隔离卸载正常。'
     } finally {

@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('app','inspect','test','all','env','probes','motion','preferences','release')][string]$Target='app',
+    [ValidateSet('app','inspect','test','all','env','probes','motion','imu','panel','preferences','release')][string]$Target='app',
     [string]$Output='bin'
 )
 $ErrorActionPreference = 'Stop'
@@ -28,12 +28,21 @@ if ($Target -eq 'preferences') {
     return
 }
 if ($Target -eq 'motion') {
-    cl.exe @flags /DGT_ZONE_MOTION /DGT_ZONE_ACCEPTANCE src\Renderer.cpp src\Displays.cpp tests\MotionProbe.cpp /Fe:obj\MotionProbe.exe /link @libs
+    cl.exe @flags /DGT_ZONE_MOTION /DGT_ZONE_ACCEPTANCE src\Renderer.cpp src\Displays.cpp src\Imu.cpp tests\MotionProbe.cpp /Fe:obj\MotionProbe.exe /link @libs
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     return
 }
+if ($Target -in 'imu','probes') {
+    cl.exe @flags /DGT_ZONE_IMU_REPLAY tests\ImuProbe.cpp /Fe:obj\ImuProbe.exe /link @libs
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    cl.exe @flags /DGT_ZONE_MAG_REPLAY tests\MagProbe.cpp /Fe:obj\MagProbe.exe /link @libs
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    cl.exe @flags tests\CalibrationProbe.cpp /Fe:obj\CalibrationProbe.exe /link @libs
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    if ($Target -eq 'imu') { return }
+}
 if ($Target -eq 'probes') {
-    foreach ($module in @('Imu','Displays')) {
+    foreach ($module in @('Displays')) {
         $probe = $module.TrimEnd('s') + 'Probe'
         cl.exe @flags "src\$module.cpp" "tests\$probe.cpp" "/Fe:obj\$probe.exe" /link @libs
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -50,10 +59,18 @@ if ($Target -in 'inspect','all') {
 }
 if ($Target -eq 'inspect') { return }
 $common = @('src\Renderer.cpp','src\Displays.cpp','src\Imu.cpp')
-if ($Target -in 'app','all','release') {
+if ($Target -in 'app','all','release','panel') {
+    . .\tools\WinUI.ps1 -Output $Output
     rc.exe /nologo /fo obj\GT-Zone.res src\GT-Zone.rc
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    cl.exe @flags @common src\Main.cpp obj\GT-Zone.res "/Fe:$Output\GT-Zone.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:NO @libs
+    if ($Target -eq 'panel') {
+        cl.exe @flags /DGT_ZONE_WINUI @common tests\WinPanelProbe.cpp obj\GT-Zone.res "/Fe:$Output\WinPanelProbe.exe" /link /SUBSYSTEM:CONSOLE /MANIFEST:NO @libs
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        & "$Output\WinPanelProbe.exe"
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        return
+    }
+    cl.exe @flags /DGT_ZONE_WINUI @common src\Main.cpp obj\GT-Zone.res "/Fe:$Output\GT-Zone.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:NO @libs
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     if ($Target -eq 'release') {
         $setup = & "$PSScriptRoot\tools\Build-Installer.ps1" -AppFile (Join-Path $Output 'GT-Zone.exe')

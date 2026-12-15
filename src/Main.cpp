@@ -10,6 +10,7 @@
 #include <cstdarg>
 #include <algorithm>
 #include "Session.h"
+#include "Calibration.h"
 #include "Canvas.h"
 #include "Journal.h"
 #include "Hotkeys.h"
@@ -18,6 +19,16 @@
 #include "Tray.h"
 #include "Donation.h"
 #include "UpdateCheck.h"
+#ifdef GT_ZONE_WINUI
+#include "WinUIHost.h"
+#include <shcore.h>
+#include <winrt/Windows.System.h>
+#include <winrt/Windows.UI.Text.h>
+#include <winrt/Windows.Storage.Streams.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
+#include <winrt/Microsoft.UI.Xaml.Input.h>
+#include <winrt/Microsoft.UI.Input.h>
+#endif
 
 namespace {
 using namespace theme;
@@ -26,6 +37,7 @@ constexpr wchar_t mainClass[]=L"GT-Zone.Console",viewClass[]=L"GT-Zone.View";
 constexpr UINT refresh=11,showConsole=WM_APP+25,exitConsole=WM_APP+26;
 constexpr int axisId=21,exportId=22,centerId=23,startId=24,outId=26,twoId=27,
     logId=28,fovId=29,flipId=31,resId=40,sideId=41,wideId=42,highId=43,yawId=44,pitchId=45,widthId=46,distId=47,refreshId=48;
+constexpr int minPlaneCm=20,maxPlaneCm=5000;
 constexpr unsigned refreshRates[]={60,90,120};
 const vector<wstring> outputLabels={L"GT全屏",L"GT全屏及实屏预览"};
 const vector<wstring> closeLabels={L"每次询问",L"最小化",L"完全退出"};
@@ -44,16 +56,82 @@ wstring fmt(const wchar_t* format,...){
     _vsnwprintf_s(buf,_TRUNCATE,localized.c_str(),args);va_end(args);return buf;
 }
 struct Hit {int id;RECT rect;wstring value;bool edit;};
+struct Console;
+#ifdef GT_ZONE_WINUI
+static bool beginNative(Console&);
+static void tickNative(Console&);
+static void resizeNative();
+static void focusNative();
+static void endNative();
+#endif
 struct Console {
+    bool nativeActive{};
     HWND main{},view{},mirror{},editor{};
     HFONT editFont{};
     HINSTANCE module=GetModuleHandleW(nullptr);
     float scale=1;
     Settings cfg;
+    TrackingOptions tracking;
+    int trackingPage{},diagPage{};
+    wstring profilePath,profileKey;
+    unsigned activeGeneration{};
+    enum Control { Response=200, Axes, Wizard, Overview, Timing,
+        ReadOff,ReadLow,ReadMedium,ReadHigh,ReadMax, Hold, Predict, Refine, Late, Magnetic,
+        BiasOn, MountOn, CalStart, CalWear, CalCancel, CalSave, CalReset, CalMag, CalFinish, CalSkip };
+    void trackAction(int id){
+        auto command=[&](CalAction a){session.imu.calibrate(a);};
+        if(id>=Response && id<=Wizard){
+            trackingPage=id-Response;
+            if(id!=Wizard)command(CalAction::Cancel);
+            return;
+        }
+        if(id==Overview || id==Timing){diagPage=id-Overview;return;}
+        if(id>=ReadOff && id<=ReadMax)tracking.reading=id-ReadOff;
+        else if(id==Hold)tracking.disableHold=!tracking.disableHold;
+        else if(id==Predict)tracking.adaptivePrediction=!tracking.adaptivePrediction;
+        else if(id==Refine)tracking.refineBias=!tracking.refineBias;
+        else if(id==Late)cfg.latePose=!cfg.latePose;
+        else if(id==Magnetic && tracking.field.valid())tracking.magnetic=!tracking.magnetic;
+        else if(id==BiasOn)tracking.savedBias=!tracking.savedBias;
+        else if(id==MountOn){tracking.savedMount=!tracking.savedMount;recenter();}
+        else if(id==CalStart)command(CalAction::Start);
+        else if(id==CalWear)command(CalAction::Wear);
+        else if(id==CalCancel)command(CalAction::Cancel);
+        else if(id==CalMag)command(CalAction::Magnet);
+        else if(id==CalFinish)command(CalAction::Fit);
+        else if(id==CalSkip)command(CalAction::Skip);
+        else if(id==CalSave){
+            auto latest=session.imu.sample();
+            if(!latest.liveGT() || latest.generation!=activeGeneration || latest.deviceKey!=profileKey ||
+               latest.calibration.step!=CalStep::Review)return;
+            if(!calibration::save(profilePath,profileKey,latest.calibration.draft)){
+                message=L"校准保存失败";return;
+            }
+            static_cast<SensorProfile&>(tracking)=latest.calibration.draft;
+            tracking.savedBias=tracking.savedMount=true;
+            tracking.magnetic=false;
+            command(CalAction::Cancel);
+            recenter();
+            journal.event("calibration",L"校准已保存");
+        }else if(id==CalReset){
+            if(MessageBoxW(main,i18n::tr(L"清除已保存的传感器校准？").c_str(),L"GT-Zone",
+               MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)return;
+            if(!DeleteFileW(profilePath.c_str()) && GetLastError()!=ERROR_FILE_NOT_FOUND){
+                message=L"无法清除校准";return;
+            }
+            static_cast<SensorProfile&>(tracking)={};
+            tracking.savedBias=tracking.savedMount=tracking.magnetic=false;
+            command(CalAction::Cancel);recenter();
+            journal.event("calibration",L"已恢复默认校准");
+        }
+        session.imu.configure(tracking,profileKey);
+        if(id<=MountOn || id==CalSave || id==CalReset)persist(true);
+    }
     Session session;
     Journal journal;
     Hotkeys hotkeys;
     WindowRouter router;
+    WindowRouter::Startup startupWindows;
     Tray tray;
     Appearance appearance=Appearance::System;
     i18n::Language language=i18n::Language::System;
@@ -85,7 +163,7 @@ struct Console {
     RECT gtRect{};
     vector<DisplayRequest> layoutDraft;
     bool waiting{},collapsed{};
-    const static int applyId=84,resetId=85,linkId=86,recoverId=87,autoMoveId=88,closeActionId=89;
+    const static int applyId=84,resetId=85,linkId=86,recoverId=87,autoMoveId=88,closeActionId=89,priorityId=92;
     void invalidate(){InvalidateRect(main,nullptr,FALSE);}
     void applyAppearance(){
         theme::apply(appearance);
@@ -146,6 +224,15 @@ struct Console {
         cfg.linkSpace=field(L"linkSpace",cfg.linkSpace,0,1)!=0;
         autoMove=field(L"moveGTWindows",autoMove,0,1)!=0;
         cfg.prediction=field(L"prediction",cfg.prediction,0,15);
+        tracking.reading=field(L"reading",tracking.reading,0,4);
+        tracking.disableHold=field(L"disableHold",tracking.disableHold,0,1)!=0;
+        tracking.adaptivePrediction=field(L"adaptivePrediction",tracking.adaptivePrediction,0,1)!=0;
+        tracking.refineBias=field(L"refineBias",tracking.refineBias,0,1)!=0;
+        tracking.magnetic=field(L"magnetic",tracking.magnetic,0,1)!=0;
+        tracking.savedBias=field(L"savedBias",tracking.savedBias,0,1)!=0;
+        tracking.savedMount=field(L"savedMount",tracking.savedMount,0,1)!=0;
+        cfg.prioritizeGT=field(L"prioritizeGT",cfg.prioritizeGT,0,1)!=0;
+        cfg.latePose=field(L"latePose",cfg.latePose,0,1)!=0;
         cfg.stability=field(L"stability",cfg.stability,0,100);
         cfg.fov=field(L"fov",int(roundf(cfg.fov*10)),200,1200)/10.f;
         cfg.axes.order=field(L"order",cfg.axes.order,0,5);
@@ -162,8 +249,8 @@ struct Console {
             d.top=field(key+L"Top",d.top,-32768,32768);
             p.yaw=field(key+L"Yaw",int(roundf(p.yaw*10)),-1800,1800)/10.f;
             p.pitch=field(key+L"Pitch",int(roundf(p.pitch*10)),-850,850)/10.f;
-            p.width=field(key+L"Width",int(roundf(p.width*100)),20,2000)/100.f;
-            p.distance=field(key+L"Distance",int(roundf(p.distance*100)),20,2000)/100.f;
+            p.width=field(key+L"Width",int(roundf(p.width*100)),minPlaneCm,maxPlaneCm)/100.f;
+            p.distance=field(key+L"Distance",int(roundf(p.distance*100)),minPlaneCm,maxPlaneCm)/100.f;
         }
     }
     void button(Canvas& c,int id,int x,int y,int w,int h,const wstring& text,Color bgColor=light,
@@ -213,12 +300,20 @@ struct Console {
             case highId:if(v<200||v>8192||v!=int(v))return false;if(d.height!=int(v))resetPositions();d.height=int(v);break;
             case yawId:if(abs(v)>180)return false;p.yaw=float(round(v*10)/10);break;
             case pitchId:if(abs(v)>85)return false;p.pitch=float(round(v*10)/10);break;
-            case widthId:if(v<0.2||v>20)return false;p.width=float(round(v*100)/100);break;
-            case distId:if(v<0.2||v>20)return false;p.distance=float(round(v*100)/100);break;
+            case widthId:case distId:
+                if(v<minPlaneCm/100.0 || v>maxPlaneCm/100.0)return false;
+                (id-10*index==widthId?p.width:p.distance)=float(round(v*100)/100);
+                break;
             default:return false;
             }
         }
         message.clear();change();return true;
+    }
+    static const wchar_t* valueError(int editing){
+        int id=editing>=resId?resId+(editing-resId)%10:editing;
+        return id==fovId?L"水平视场角范围为20°到120°。":id==yawId?L"左右角度范围为-180°到180°。":
+            id==pitchId?L"上下角度范围为-85°到85°。":id>=widthId?L"屏幕宽度和观看距离范围为0.2到50米。":
+            L"请输入320×200到8192×8192范围内的整数宽高。";
     }
     void finishEdit(bool apply){
         if(!editor)return;
@@ -227,10 +322,7 @@ struct Console {
             wchar_t buf[64]{},*end=nullptr;
             GetWindowTextW(e,buf,64);auto value=wcstod(buf,&end);
             if(end==buf || *end || !setValue(editing,value)) {
-                int id=editing>=resId?resId+(editing-resId)%10:editing;
-                message=id==fovId?L"水平视场角范围为20°到120°。":id==yawId?L"左右角度范围为-180°到180°。":
-                    id==pitchId?L"上下角度范围为-85°到85°。":id>=widthId?L"屏幕宽度和观看距离范围为0.2到20米。":
-                    L"请输入320×200到8192×8192范围内的整数宽高。";
+                message=valueError(editing);
             }
         }
         editing=0;
@@ -289,6 +381,23 @@ struct Console {
         journal.event("recenter",L"重新居中");
         nextSample=0;invalidate();
     }
+    bool primaryA()const{
+        return !dest.screens.empty() && dest.screens.front().primary &&
+            (dest.desktopShift.x || dest.desktopShift.y);
+    }
+    void centerConsoleOnA(){
+        if(!primaryA())return;
+        const auto& a=dest.screens.front();
+        MONITORINFO info{sizeof(info)};
+        if(GetMonitorInfoW(a.monitor,&info) && EqualRect(&info.rcMonitor,&a.rect)){
+            // The first move can trigger WM_DPICHANGED. Recalculate after it
+            // so the fixed-size console is centred at the target scale.
+            auto initial=GetDpiForWindow(main);
+            sizeForDpi(initial,info.rcWork);
+            auto current=GetDpiForWindow(main);
+            if(current!=initial)sizeForDpi(current,info.rcWork);
+        }
+    }
     void panel(bool show){
         if(exiting || ending)return;
         if(!IsWindowEnabled(main)){
@@ -302,11 +411,21 @@ struct Console {
             SetForegroundWindow(view);return;
         }
         minimizedToTray=false;
+        if(view && primaryA()){
+            auto monitor=MonitorFromWindow(main,MONITOR_DEFAULTTONULL);
+            if(!monitor || monitor==MonitorFromWindow(view,MONITOR_DEFAULTTONULL))centerConsoleOnA();
+        }
         if(view && MonitorFromWindow(main,MONITOR_DEFAULTTONEAREST)==MonitorFromWindow(view,MONITOR_DEFAULTTONEAREST))
             SetWindowPos(view,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
         ShowWindow(main,SW_RESTORE);
         SetWindowPos(main,HWND_NOTOPMOST,0,0,0,0,SWP_NOSIZE|SWP_NOMOVE|SWP_SHOWWINDOW);
         SetForegroundWindow(main);
+    }
+    void destroyConsole(){
+#ifdef GT_ZONE_WINUI
+        if(nativeActive){nativeActive=false;endNative();}
+#endif
+        DestroyWindow(main);
     }
     void quit(){
         if(exiting)return;
@@ -319,7 +438,7 @@ struct Console {
         finishEdit(true);
         exiting=true;
         if(running)stop();
-        else DestroyWindow(main);
+        else destroyConsole();
     }
     void closeConsole(){
         if(exiting || askingClose || !IsWindowEnabled(main))return;
@@ -389,11 +508,15 @@ struct Console {
         }
         journal.event("display",fmt(L"GT输出 %ld×%ld %uHz",r.right-r.left,r.bottom-r.top,d.hz));
         bool sameScreen=MonitorFromWindow(main,MONITOR_DEFAULTTONEAREST)==MonitorFromWindow(view,MONITOR_DEFAULTTONEAREST);
-        if(sameScreen)ShowWindow(main,SW_HIDE);
+        const bool recover=primaryA() && startupWindows.armed;
+        if(sameScreen && !recover)ShowWindow(main,SW_HIDE);
         SetWindowPos(view,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_SHOWWINDOW);
         if(d.desktop)journal.event("display",L"实屏同步GT视角");
         configureRouter();
-        if(sameScreen)SetForegroundWindow(view);
+        if(recover && !minimizedToTray && IsWindowVisible(main) && !IsIconic(main)){
+            centerConsoleOnA();
+            panel(true);
+        }else if(sameScreen)SetForegroundWindow(view);
         return view;
     }
     void stop(){
@@ -403,6 +526,7 @@ struct Console {
     }
     void launch() {
         if(running){stop();return;}
+        session.imu.calibrate(CalAction::Cancel);
         refreshTopology();
         if(!hasGT || !session.imu.sample().liveGT()){
             message=hasGT?L"等待GT姿态数据":L"请连接GT并启用独立显示。";
@@ -424,6 +548,7 @@ struct Console {
             i18n::tr(L"启动空间桌面").c_str(),MB_OKCANCEL|MB_ICONINFORMATION)!=IDOK)return;
         persist(true);
         message.clear();warnFollow=false;modeEvents=session.imu.sample().modeEvents;
+        startupWindows.capture(physical.size()==1 && EqualRect(&physical.front(),&gtRect),gtRect);
         running=true;stopping=false;
         journal.event("start",fmt(L"%s · %d块虚拟屏 · %s",outputLabels[int(cfg.output)].c_str(),cfg.count(),gtNote.c_str()));
         for(auto r:physical)journal.event("layout",fmt(L"%s %ld×%ld (%ld,%ld)",EqualRect(&r,&gtRect)?L"GT":L"原屏",
@@ -441,7 +566,11 @@ struct Console {
         message.clear();
         if(b.edit){beginEdit(b);return;}
         int id=b.id;
-        if(id>=1 && id<=7)page=id-1;
+        if(id>=Response && id<=CalSkip)trackAction(id);
+        else if(id>=1 && id<=7){
+            page=id-1;
+            if(page!=2 && sample.calibration.step!=CalStep::Idle)session.imu.calibrate(CalAction::Cancel);
+        }
         else if(id>=themeId && id<themeId+3){
             appearance=Appearance(id-themeId);applyAppearance();persist(true);
         }
@@ -462,6 +591,7 @@ struct Console {
         else if(id==dismissId)zoom=-1;
         else if(id==9)collapsed=!collapsed;
         else if(id>=80&&id<84)selected=id-80;
+        else if(id==priorityId && !running){cfg.prioritizeGT=!cfg.prioritizeGT;persist(true);}
         else if(id==linkId)cfg.linkSpace=!cfg.linkSpace;
         else if(id==autoMoveId){
             autoMove=!autoMove;configureRouter();
@@ -533,10 +663,30 @@ struct Console {
     }
     void timer(){
         sample=session.imu.sample();
+        if(sample.liveGT() && sample.generation!=activeGeneration){
+            activeGeneration=sample.generation;
+            profileKey=sample.deviceKey;
+            static_cast<SensorProfile&>(tracking)=calibration::load(profilePath,profileKey);
+            if(!tracking.valid())tracking.savedBias=tracking.savedMount=tracking.magnetic=false;
+            if(!tracking.field.valid())tracking.magnetic=false;
+            session.imu.configure(tracking,profileKey);
+            if(tracking.savedMount)session.camera.recenter();
+        }
         auto now=GetTickCount64();
         checkAutomatically(now);
+        if(running){diag=session.diagnostics();if(diag.live)session.pollTopology(now);}
         if(canRecover()){
+            if(diag.live && startupWindows.armed && primaryA() &&
+               router.recoverStartup(startupWindows,dest.screens)){
+                journal.event("windows",L"仅GT启动，找回已有窗口到A屏");
+            }
             auto count=router.tick();
+            // Restoring a maximized app can cover the console after the
+            // asynchronous placement. Raise it once without stealing focus.
+            if(count.startupDone && primaryA() && !minimizedToTray && !exiting &&
+               IsWindowVisible(main) && !IsIconic(main) &&
+               MonitorFromWindow(main,MONITOR_DEFAULTTONULL)==dest.screens.front().monitor)
+                SetWindowPos(main,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
             if(count.moved || count.failed){
                 windowNotice=fmt(L"已移到A屏 %d个窗口",count.moved);
                 if(count.failed)windowNotice+=fmt(L"  ·  %d个未移回",count.failed);
@@ -549,7 +699,6 @@ struct Console {
             journal.event("device",L"检测到眼镜空间键，请确认Follow模式");
         }
         angles=pose::angles(session.camera.read(sample,cfg.axes));
-        if(running)diag=session.diagnostics();
         auto device=sample.device+L" · "+sample.interfaceName+L" · "+
             (sample.tracking?L"已连接 "+std::to_wstring(sample.generation):sample.status);
         if(device!=lastDevice){
@@ -562,7 +711,12 @@ struct Console {
             journal.metrics(sample,angles,cfg,diag);
             nextSample=now+(running?250:1000);
         }
-        if(IsWindowVisible(main)&&!IsIconic(main))invalidate();
+        if(IsWindowVisible(main)&&!IsIconic(main)){
+#ifdef GT_ZONE_WINUI
+            if(nativeActive){tickNative(*this);return;}
+#endif
+            invalidate();
+        }
     }
     void sizeForDpi(UINT dpi,RECT area,int left=INT_MIN,int top=INT_MIN){
         finishEdit(true);
@@ -598,7 +752,12 @@ struct Console {
             if(appearance==Appearance::System)applyAppearance();
             if(language==i18n::Language::System && msg==WM_SETTINGCHANGE)applyLanguage();
             break;
+#ifdef GT_ZONE_WINUI
+        case WM_SIZE:if(nativeActive)resizeNative();break;
+        case WM_SETFOCUS:if(nativeActive)focusNative();break;
+#endif
         case WM_PAINT:{
+            if(nativeActive){ValidateRect(main,nullptr);return 0;}
             PAINTSTRUCT ps;auto dc=BeginPaint(main,&ps);RECT rc;GetClientRect(main,&rc);
             HDC mem=CreateCompatibleDC(dc);auto bmp=CreateCompatibleBitmap(dc,rc.right,rc.bottom);
             auto old=SelectObject(mem,bmp);paint(mem);
@@ -645,7 +804,7 @@ struct Console {
             auto b=hit({GET_X_LPARAM(l),GET_Y_LPARAM(l)});
             finishEdit(true);SetFocus(main);
             POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)};
-            if(b.id>=100){startDrag(b.id-100,p);return 0;}
+            if(b.id>=100&&b.id<104){startDrag(b.id-100,p);return 0;}
             if(b.id==90 || b.id==91){slider=b.id;SetCapture(main);setSlider(p);return 0;}
             click(b);invalidate();return 0;
         }
@@ -692,12 +851,13 @@ struct Console {
         case openView:return (LRESULT)openOutput(*(ViewRequest*)l);
         case closeView:closeOutput();return 0;
         case finished:
+            startupWindows={};
             session.join();running=stopping=waiting=false;layoutDraft.clear();diag=session.diagnostics();refreshTopology();
             journal.event(w?"error":"finish",diag.note);
             lastNote.clear();nextSample=0;
             if(w)message=diag.note;
             if(w&&!ending&&!exiting){panel(true);MessageBoxW(main,i18n::tr(message).c_str(),consoleTitle().c_str(),MB_ICONWARNING);}
-            if(exiting)DestroyWindow(main);
+            if(exiting)destroyConsole();
             else if(!minimizedToTray && !ending){
                 if(!IsWindowVisible(main))ShowWindow(main,SW_SHOW);
                 SetWindowPos(main,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE);
@@ -765,7 +925,9 @@ struct Console {
         auto folder=dataDirectory();
         journal.start(folder);
         if(!folder.empty())ini=folder+L"\\settings.ini";
+        if(!folder.empty())profilePath=folder+L"\\sensors.gtz";
         persist(false);
+        session.imu.configure(tracking);
         i18n::set(language);
         theme::apply(appearance);
         if(!hasDesktop)cfg.output=OutputMode::GT;
@@ -775,6 +937,9 @@ struct Console {
         sizeForDpi(GetDpiForWindow(main),mi.rcWork);
         tray.add(main);
         applyAppearance();
+#ifdef GT_ZONE_WINUI
+        nativeActive=beginNative(*this);
+#endif
         checkAutomatically(GetTickCount64());
         mapped=hotkeys.bind(main,journal);
         session.imu.setTuning(cfg.prediction,cfg.stability);session.imu.start();
@@ -782,9 +947,15 @@ struct Console {
         if(!IsWindowVisible(main))ShowWindow(main,SW_SHOW);
         UpdateWindow(main);
         MSG m{};while(GetMessageW(&m,nullptr,0,0)>0){TranslateMessage(&m);DispatchMessageW(&m);}
+#ifdef GT_ZONE_WINUI
+        if(nativeActive){nativeActive=false;endNative();}
+#endif
         return int(m.wParam);
     }
 };
+#ifdef GT_ZONE_WINUI
+#include "NativePanel.inl"
+#endif
 }
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
     HANDLE singleton=CreateMutexW(nullptr,FALSE,L"Local\\GT-Zone.Desktop.Console");

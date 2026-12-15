@@ -3,15 +3,18 @@
 #include "Displays.h"
 #include "Topology.h"
 #include "Renderer.h"
-#include "Pose.h"
+#include "Camera.h"
 #include <d3d11_1.h>
-#include <dxgi1_3.h>
+#include <d3dcompiler.h>
+#include <dxgi1_5.h>
 #include <winrt/base.h>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cwchar>
 #include <thread>
+
+#pragma comment(lib, "d3dcompiler.lib")
 
 namespace {
 using Clock=std::chrono::steady_clock;
@@ -35,8 +38,67 @@ void pump(){
     }
 }
 
+// A bounded game-like scene on the producer's D3D device. One native-size
+// triangle per content frame, with a fixed number of animated parallax layers.
+// Retain the encoded marker for the same changed-frame test on both paths.
+struct Scene {
+    winrt::com_ptr<ID3D11VertexShader> vs;
+    winrt::com_ptr<ID3D11PixelShader> ps;
+    winrt::com_ptr<ID3D11Buffer> params;
+
+    void start(ID3D11Device* device,ID3D11DeviceContext* ctx,LONG width,LONG height){
+        static constexpr char source[]=R"(
+            cbuffer Animation : register(b0) { float phase; };
+            struct V {float4 position : SV_Position; float2 uv : TEXCOORD;};
+            V vs(uint i : SV_VertexID){
+                V o;
+                o.uv=float2((i<<1)&2, i&2);
+                o.position=float4(o.uv*float2(2,-2)+float2(-1,1),0,1);
+                return o;
+            }
+            float4 ps(V v) : SV_Target {
+                float3 col=lerp(float3(.04,.09,.19),float3(.45,.59,.76),v.uv.y);
+                [unroll] for(int i=0;i<6;++i){
+                    float s=v.uv.x*(5+i)+phase*(1+i*.5)+i;
+                    float ridge=.38+i*.091+.061*sin(s)+.023*cos(s*2.4)+.008*sin(s*7.1);
+                    col=lerp(col,float3(.22,.39,.50)*(1-i*.15),smoothstep(ridge-.001,ridge+.001,v.uv.y));
+                }
+                return float4(col,1);
+            }
+        )";
+        auto compile=[&](const char* entry,const char* target){
+            winrt::com_ptr<ID3DBlob> blob,errors;
+            auto hr=D3DCompile(source,sizeof(source)-1,nullptr,nullptr,nullptr,entry,target,
+                               D3DCOMPILE_OPTIMIZATION_LEVEL3,0,blob.put(),errors.put());
+            if(FAILED(hr) && errors)printf("producer shader: %s\n",static_cast<const char*>(errors->GetBufferPointer()));
+            winrt::check_hresult(hr);
+            return blob;
+        };
+        auto v=compile("vs","vs_5_0"),p=compile("ps","ps_5_0");
+        winrt::check_hresult(device->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,vs.put()));
+        winrt::check_hresult(device->CreatePixelShader(p->GetBufferPointer(),p->GetBufferSize(),nullptr,ps.put()));
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth=16;
+        desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        winrt::check_hresult(device->CreateBuffer(&desc,nullptr,params.put()));
+        const D3D11_VIEWPORT vp{0,0,float(width),float(height),0,1};
+        ctx->RSSetViewports(1,&vp);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vs.get(),nullptr,0);
+        ctx->PSSetShader(ps.get(),nullptr,0);
+        auto* buffer=params.get();
+        ctx->PSSetConstantBuffers(0,1,&buffer);
+    }
+    void draw(ID3D11DeviceContext* ctx,ID3D11RenderTargetView* target,unsigned frame){
+        const float animation[4]={frame*.01f};
+        ctx->UpdateSubresource(params.get(),0,nullptr,animation,0,0);
+        ctx->OMSetRenderTargets(1,&target,nullptr);
+        ctx->Draw(3,0);
+    }
+};
+
 // Independent foreground content, paced by the virtual display's own DXGI chain.
-void produce(std::stop_token stop,RECT r,std::atomic<unsigned>& submitted){
+void produce(std::stop_token stop,RECT r,std::atomic<unsigned>& submitted,unsigned passes,bool uncapped){
     using winrt::check_hresult;
     using winrt::com_ptr;
     Overlay window(r);
@@ -56,12 +118,22 @@ void produce(std::stop_token stop,RECT r,std::atomic<unsigned>& submitted){
     d.Width=w;d.Height=h;d.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
     d.SampleDesc.Count=1;d.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
     d.BufferCount=2;d.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    // Vary only the producer's swap chain. The GT always keeps its own
+    // deadline, full-size source texture and regular output settings.
+    if(uncapped){
+        BOOL tearing=FALSE;
+        auto f5=factory.try_as<IDXGIFactory5>();
+        if(f5 && SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,&tearing,sizeof(tearing))) && tearing)
+            d.Flags|=DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    }
     com_ptr<IDXGISwapChain1> chain;
     check_hresult(factory->CreateSwapChainForHwnd(device.get(),window.h,&d,nullptr,nullptr,chain.put()));
     com_ptr<ID3D11Texture2D> back;
     com_ptr<ID3D11RenderTargetView> view;
     check_hresult(chain->GetBuffer(0,IID_PPV_ARGS(back.put())));
     check_hresult(device->CreateRenderTargetView(back.get(),nullptr,view.put()));
+    Scene scene;
+    if(passes)scene.start(device.get(),context.get(),w,h);
 
     const float bg[]={.045f,.08f,.12f,1},blue[]={.08f,.45f,.78f,1};
     const RECT center{w/2-80,h/2-48,w/2+80,h/2+48};
@@ -76,17 +148,27 @@ void produce(std::stop_token stop,RECT r,std::atomic<unsigned>& submitted){
         // screen image produces exactly the same code even as the view turns.
         int a=frame&15,b=(frame>>4)&15;
         const float code[]={(32+8*a)/255.f,(112-2*a-b)/255.f,(40+8*b)/255.f,1};
-        context->ClearRenderTargetView(view.get(),bg);
+        if(passes){
+            for(unsigned pass=0;pass<passes;++pass)scene.draw(context.get(),view.get(),frame+pass);
+        }
+        else context->ClearRenderTargetView(view.get(),bg);
         context->ClearView(view.get(),blue,&bar,1);
         context->ClearView(view.get(),code,&center,1);
-        HRESULT hr=chain->Present(1,0);
+        HRESULT hr=chain->Present(uncapped?0:1,(d.Flags&DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)?DXGI_PRESENT_ALLOW_TEARING:0);
         check_hresult(hr);
         if(hr==DXGI_STATUS_OCCLUDED){Sleep(10);continue;}
         submitted.store(++frame,std::memory_order_relaxed);
     }
 }
 
-bool test(const DisplayInfo& screen,unsigned hz){
+void report(const char* label,const LatencyWindow& window){
+    auto v=window.summary();
+    if(v.count)printf("  %-32s n=%u P50/P95/P99 %.4f/%.4f/%.4f ms\n",label,v.count,v.p50,v.p95,v.p99);
+    else printf("  %-32s no samples\n",label);
+}
+
+bool test(const DisplayInfo& screen,unsigned hz,bool late,const std::vector<pose::Quaternion>& input,Imu* imu,
+          bool priority,unsigned passes,bool uncapped){
     topology::Snapshot desktop;
     if(!desktop.read() || !desktop.gt() || desktop.mirrored())return false;
     const auto& gt=*desktop.gt();
@@ -100,34 +182,65 @@ bool test(const DisplayInfo& screen,unsigned hz){
     std::atomic<unsigned> submitted{};
     std::atomic<HRESULT> failure{S_OK};
     std::jthread content([&](std::stop_token stop){
-        try{produce(stop,screen.rect,submitted);}
+        try{produce(stop,screen.rect,submitted,passes,uncapped);}
         catch(...){failure=winrt::to_hresult();}
     });
     Overlay output(gt.rect);
     Renderer renderer;
     std::wstring error;
-    if(!renderer.start(output.h,{screen.monitor},error,gt.hz,{screen.hz})){
+    if(!renderer.start(output.h,{screen.monitor},error,gt.hz,{screen.hz},nullptr,priority)){
         printf("renderer: %s\n",winrt::to_string(error).c_str());return false;
     }
     std::vector<Plane> planes{{0,0,2.4f,1.5f}};
-    auto start=Clock::now(),measure=start+2s;
-    unsigned previous=0,changes=0,samples=0,draws=0,initial=0;
+    auto measure=Clock::now()+2s;
+    unsigned previous=0,changes=0,samples=0,draws=0,initial=0,attempts=0,fast=0,initialStalls=0;
+    Camera camera;
+    unsigned generation=imu ? imu->poseSample().generation : 0;
+    LatencyWindow software,hid,present,wait,capture,interval;
+    Clock::time_point lastSubmit{};
     bool havePixel=false;
-    while(Clock::now()<measure+4s){
+    while(attempts<input.size()){
         pump();
         winrt::check_hresult(failure.load());
-        renderer.waitForFrame();
-        float t=std::chrono::duration<float>(Clock::now()-start).count();
-        auto q=pose::fromAngles({std::sin(3.f*t),0,0});
+        const auto now=Clock::now();
+        const bool warmup=now<measure;
+        if(!warmup && !attempts){
+            measure=now;
+            initial=submitted.load();
+            initialStalls=renderer.stats().stalls;
+        }
+        if(now>measure+12s){puts("output stalled");return false;}
+        if(late)renderer.waitForFrame(40.6f,planes);
+        else renderer.waitForFrame();
+        Clock::time_point usedAt{};
+        const auto posePoll=Clock::now();
+        auto q=input[attempts];
+        if(imu) {
+            auto sample=imu->poseSample();
+            if(!sample.liveGT() || sample.generation!=generation){
+                puts("HID stream interrupted; discarding this run.");
+                return false;
+            }
+            q=camera.read(sample,{},&usedAt);
+        }
         if(!renderer.draw(q.x,q.y,q.z,q.w,40.6f,planes,error)){
             printf("draw: %s\n",winrt::to_string(error).c_str());return false;
         }
+        if(warmup)continue;
+        ++attempts;
+        auto frame=renderer.stats();
+        if(!frame.presented)continue;
+        software.push(hostMs(frame.submittedAt-posePoll));
+        if(usedAt!=Clock::time_point{})hid.push(hostMs(frame.submittedAt-usedAt));
+        present.push(frame.presentCpuMs);
+        wait.push(frame.waitMs);
+        capture.push(frame.captureMs);
+        if(draws)interval.push(hostMs(frame.submittedAt-lastSubmit));
+        lastSubmit=frame.submittedAt;
+        if(frame.latePose)++fast;
+        ++draws;
         unsigned rgb{};
         bool ready=renderer.samplePixel(rgb);
-        auto now=Clock::now();
-        if(now<measure)continue;
-        if(!draws){measure=now;initial=submitted.load();}
-        ++draws;
         if(!ready)continue;
         ++samples;
         if(havePixel && rgb!=previous)++changes;
@@ -135,11 +248,27 @@ bool test(const DisplayInfo& screen,unsigned hz){
     }
     double seconds=std::chrono::duration<double>(Clock::now()-measure).count();
     auto stats=renderer.stats();
-    printf("%.3f s | producer %.2f fps | render %.2f fps | sampled %.2f fps | changed content %.2f fps\n",
-        seconds,(submitted.load()-initial)/seconds,draws/seconds,samples/seconds,changes/seconds);
+    printf("%s | %s poses %u | presented %u | skipped %u | late path %u\n",
+        late?"late":"baseline",imu?"HID":"synthetic",attempts,draws,attempts-draws,fast);
+    printf("scheduling %s | MMCSS %d | CPU boost %d | GPU priority %+d | stalls after warmup %u\n",
+        priority?"priority":"original",int(stats.mmcss),int(stats.cpuBoost),stats.gpuPriority,stats.stalls-initialStalls);
+    if(imu)report("Host HID receipt -> Present",hid);
+    report("Pose poll -> Present",software);
+    report("CPU in Present",present);
+    report("DXGI wait + pacing",wait);
+    report("WGC pull + issue GPU copies",capture);
+    report("Present call spacing",interval);
+    printf("%.3f s | producer %.2f fps | render %.2f fps | sampled %.2f fps | %s %.2f/s\n",
+        seconds,(submitted.load()-initial)/seconds,draws/seconds,samples/seconds,
+        imu?"centre pixel transitions (includes head motion)":"changed desktop frames",changes/seconds);
     printf("last interval: WGC %.2f fps | renderer %.2f fps | texture %dx%d -> %dx%d\n",
         stats.captureFps[0],stats.fps,stats.widths[0],stats.heights[0],stats.outputWidth,stats.outputHeight);
-    return changes>0 && display->hz==hz && stats.widths[0]==screen.width && stats.heights[0]==screen.height &&
+    if(stats.dxgiFps>=0)printf("last interval: DXGI %.2f fps\n",stats.dxgiFps);
+    else puts("last interval: DXGI statistics unavailable");
+    // A wearer can look away from the centre marker. Its colour transitions
+    // only measure content rate on the deterministic centre-facing path.
+    return (imu ? hid.summary().count>0 : changes>0) && (!late || fast==draws) && display->hz==hz &&
+        stats.widths[0]==screen.width && stats.heights[0]==screen.height &&
         stats.outputWidth==gt.rect.right-gt.rect.left && stats.outputHeight==gt.rect.bottom-gt.rect.top;
 }
 }
@@ -148,12 +277,51 @@ int wmain(int argc,wchar_t** argv){
     setvbuf(stdout,nullptr,_IONBF,0);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     winrt::init_apartment();
+    if(argc==2 && !wcscmp(argv[1],L"--warp")){
+        std::wstring error;
+        if(!Renderer::checkSoftwareRenderer(error)){
+            printf("FAIL: %s\n",winrt::to_string(error).c_str());
+            return 1;
+        }
+        puts("PASS D3D11 WARP: native 4K -> 1080p, 1-4 planes, baseline vs late vs reused matrices");
+        puts("Offscreen software rendering only. No WGC, swap chain, GT or latency measurement.");
+        return 0;
+    }
     unsigned hz=argc>1?_wtoi(argv[1]):120;
     int height=argc>2?_wtoi(argv[2]):2160;
-    if(hz<1 || hz>240 || (height!=1080 && height!=1440 && height!=2160))return 2;
+    bool compare=false,late=false,live=false,priorityCompare=false,uncapped=false;
+    unsigned passes=0;
+    for(int i=3;i<argc;++i){
+        if(!wcscmp(argv[i],L"--compare"))compare=true;
+        else if(!wcscmp(argv[i],L"--late"))late=true;
+        else if(!wcscmp(argv[i],L"--live"))live=true;
+        else if(!wcscmp(argv[i],L"--priority-compare"))priorityCompare=true;
+        else if(!wcscmp(argv[i],L"--uncapped"))uncapped=true;
+        else if(!wcscmp(argv[i],L"--workload"))passes=1;
+        else if(!wcscmp(argv[i],L"--passes") && i+1<argc){
+            passes=_wtoi(argv[++i]);
+            if(passes<1 || passes>24)return 2;
+        }
+        else return 2;
+    }
+    if(priorityCompare && (compare || late || live)){
+        puts("--priority-compare uses synthetic poses and a fixed sampling path; omit --compare, --late and --live.");
+        return 2;
+    }
+    if((late && compare) || hz<1 || hz>240 || (height!=1080 && height!=1440 && height!=2160))return 2;
     topology::Snapshot before;
     if(!before.read() || !before.gt() || before.mirrored()){
         puts("Independent GT display required");return 2;
+    }
+    std::unique_ptr<Imu> imu;
+    if(live){
+        imu=std::make_unique<Imu>();
+        imu->start();
+        auto until=Clock::now()+5s;
+        while(!imu->poseSample().liveGT() && Clock::now()<until)Sleep(25);
+        if(!imu->poseSample().liveGT()){
+            puts("Live GT HID stream required");return 2;
+        }
     }
     DisplayRequest request{height*16/9,height};
     request.hz=hz;
@@ -171,7 +339,19 @@ int wmain(int argc,wchar_t** argv){
     bool ok=false;
     try{
         auto screens=displays.screens();
-        ok=screens.size()==1 && screens[0].height==height && test(screens.front(),hz);
+        // Repeat the identical ordered pose sequence. Video activity and OS/GPU
+        // scheduling are live. Pixel sampling is included on both paths.
+        unsigned rate=before.gt()->hz ? before.gt()->hz : hz;
+        std::vector<pose::Quaternion> poses;
+        for(unsigned i=0;i<std::min(512u,rate*4);++i)
+            poses.push_back(pose::fromAngles({std::sin(3.f*i/rate),0,0}));
+        puts(live?"Live HID. Motion varies between runs. Host software only, not motion-to-photon latency.":
+                  "Host software only; synthetic orientation, no HID or optical latency.");
+        if(uncapped)puts("Producer Present sync interval 0. Measured producer rate counts submissions.");
+        if(passes)printf("Producer workload: animated full-resolution terrain and a frame marker, %u draws per frame.\n",passes);
+        if(priorityCompare)puts("Scheduling comparison: original, then prioritized. Identical pose input; live OS and GPU scheduling.");
+        ok=screens.size()==1 && screens[0].height==height && test(screens.front(),hz,late,poses,imu.get(),!priorityCompare,passes,uncapped);
+        if(ok && (compare || priorityCompare))ok=test(screens.front(),hz,compare,poses,imu.get(),true,passes,uncapped);
     }catch(const winrt::hresult_error& e){
         printf("D3D or window error 0x%08X\n",unsigned(e.code().value));
     }

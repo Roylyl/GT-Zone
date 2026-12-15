@@ -1,4 +1,5 @@
 #include "Imu.h"
+#include "Calibration.h"
 #include <windows.h>
 #include <cfgmgr32.h>
 extern "C" {
@@ -71,6 +72,7 @@ struct Port {
     Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     HIDP_CAPS caps{};
     bool writable;
+    USHORT revision{};
 
     Port(HANDLE handle, bool write) : hid(handle), writable(write) {}
 
@@ -79,6 +81,7 @@ struct Port {
         attributes.Size = sizeof(attributes);
         if (!event.value || !HidD_GetAttributes(hid, &attributes) ||
             attributes.VendorID != (gt ? 0x3941 : 0x1BBB) || attributes.ProductID != 0xAF50) return false;
+        revision=attributes.VersionNumber;
         PHIDP_PREPARSED_DATA parsed{};
         if (!HidD_GetPreparsedData(hid, &parsed)) return false;
         auto status = HidP_GetCaps(parsed, &caps);
@@ -132,6 +135,49 @@ struct Fusion {
     Clock::time_point previous{}, baseline{};
     unsigned previousTick{}, baseTick{};
     double tickSeconds = 0.0001;
+    mag::Heading heading;
+    calibration::Wizard wizard;
+    XMFLOAT3 previousMag{};
+    float magAge{}, magWindow{}, correction{}, motionMemory{};
+    unsigned changes{};
+    bool usingBias{}, refining{};
+    XMFLOAT3 applied{};
+    XMVECTOR previousRate=XMVectorZero();
+
+    void field(const unsigned char* frame, ImuSample& s, float dt, float speed,
+               const TrackingOptions& options) {
+        // 0x99 0x65 payload. Tick occupies bytes 40..43, not magnetic Z.
+        XMFLOAT3 raw{};
+        std::memcpy(&raw.x,frame+32,4);
+        std::memcpy(&raw.y,frame+36,4);
+        std::memcpy(&raw.z,frame+52,4);
+        if(!mag::detail::usable(raw))raw={};
+        s.magRaw=raw;
+        magWindow+=dt;
+        magAge+=dt;
+        if(mag::detail::usable(raw) && !mag::detail::same(raw,previousMag)){
+            previousMag=raw;
+            ++changes;
+            magAge=0;
+        }
+        s.magFresh=mag::detail::usable(raw) && magAge<=.2f;
+        if(magWindow>=1.f){
+            s.magHz=changes/magWindow;
+            magWindow=0;
+            changes=0;
+        }
+        if(!s.magFresh)s.magHz=0;
+        const auto r=heading.update(raw,rotation,up,dt,speed,options.field,options.magnetic && wizard.view().step==CalStep::Idle);
+        if(r.correctionDeg!=0){
+            auto yaw=XMQuaternionRotationNormal(up,XMConvertToRadians(r.correctionDeg));
+            rotation=XMQuaternionNormalize(XMQuaternionMultiply(rotation,yaw));
+            correction+=r.correctionDeg;
+        }
+        s.magState=r.status;
+        s.magCorrection=correction;
+        s.magError=r.errorDeg;
+        s.magStrength=r.strength;
+    }
 
     float interval(Clock::time_point now, unsigned tick) {
         if (previous == Clock::time_point{}) {
@@ -169,7 +215,9 @@ struct Fusion {
             sum = XMVectorAdd(sum, XMVectorScale(dps, dt));
             energy += XMVectorGetX(XMVector3LengthSq(dps)) * dt;
             weight += dt;
-            if (weight < (calibrated ? 0.85f : 0.7f)) return;
+            // During initial acquisition, use full one-second windows: normal
+            // worn tremor is noisier than a stationary desk measurement.
+            if (weight < (calibrated ? 0.85f : refining ? 0.99995f : 0.7f)) return;
             auto mean = XMVectorScale(sum, 1.f / weight);
             const auto variance = energy / weight - XMVectorGetX(XMVector3LengthSq(mean));
             const auto offset = XMVectorGetX(XMVector3Length(XMVectorSubtract(mean, bias)));
@@ -177,7 +225,31 @@ struct Fusion {
             // several quiet windows refine the estimate instead of rejecting
             // all future updates when one axis is initially off by 0.1 dps.
             const bool resting = variance < 0.07f;
-            if (variance < 2.6f && (resting || still)) {
+            if(refining){
+                // Initial acquisition accepts two adjacent worn-headset
+                // windows with consistent bias along gravity. Later changes
+                // require much tighter agreement so slow pans are preserved.
+                const auto difference=XMVectorSubtract(mean,XMVectorScale(quietSum,1.f/std::max(1u,quietWindows)));
+                const float delta=XMVectorGetX(XMVector3Length(difference));
+                const float vertical=std::abs(XMVectorGetX(XMVector3Dot(difference,up)));
+                const bool acceptable=calibrated ? variance<=.06f && offset<=.055f :
+                    variance<1.5f && offset<(resting?.72f:.45f) && (resting || still);
+                const bool agree=calibrated?delta<.012f:delta<.24f && vertical<.08f;
+                if(!acceptable || (quietWindows && !agree)){
+                    quietWindows=0;
+                    quietSum=XMVectorZero();
+                }
+                if(acceptable){
+                    quietSum=XMVectorAdd(quietSum,mean);
+                    if(++quietWindows==(calibrated?3u:2u)){
+                        auto candidate=XMVectorScale(quietSum,1.f/quietWindows);
+                        bias=calibrated?XMVectorLerp(bias,candidate,.7f):candidate;
+                        calibrated=true;
+                        quietWindows=0;
+                        quietSum=XMVectorZero();
+                    }
+                }
+            }else if (variance < 2.6f && (resting || still)) {
                 if (!calibrated && offset < (resting ? 0.72f : 0.42f)) {
                     bias = mean;
                     calibrated = true;
@@ -186,24 +258,36 @@ struct Fusion {
                     if (++quietWindows == 3) {
                         const auto candidate = XMVectorScale(quietSum, 1.f / 3.f);
                         if (XMVectorGetX(XMVector3Length(XMVectorSubtract(candidate, bias))) < 0.20f)
-                            bias = XMVectorLerp(bias, candidate, 0.4f);
+                            bias = XMVectorLerp(bias, candidate, .4f);
                         quietWindows = 0;
                         quietSum = XMVectorZero();
                     }
                 }
             }
+        }else if(refining){
+            quietWindows=0;
+            quietSum=XMVectorZero();
         }
         weight = energy = 0;
         sum = XMVectorZero();
     }
 
-    XMVECTOR stabilize(FXMVECTOR rate, float dt, float strength, float predictionMs, ImuSample& state) {
+    XMVECTOR stabilize(FXMVECTOR rate, float dt, float strength, float predictionMs, ImuSample& state,const TrackingOptions& options) {
+        auto ramp=[](float x,float a,float b){
+            x=std::clamp((x-a)/(b-a),0.f,1.f);
+            return x*x*(3.f-2.f*x);
+        };
+        state.hold=false;
+        state.leadMs=0;
+        const auto prior=previousRate;
+        previousRate=rate;
         const float active = XMVectorGetX(XMVector3Length(rate));
         if (dt <= 0.f || dt > 0.015f) {
             velocity = slowVelocity = XMVectorZero();
             shortEnergy = quietTime = 0.f;
             still = false;
             visible = rotation;
+            motionMemory=0;
         }
         velocity = XMVectorLerp(velocity, rate, dt / (dt + 0.003f));
         const float slowAlpha = dt / (dt + 0.045f);
@@ -225,7 +309,29 @@ struct Fusion {
         // even sustained sub-degree turns keep advancing the underlying pose.
         const float ratio = speed / (still ? 3.5f : 4.5f);
         const float r2 = ratio * ratio;
-        const float tau = strength * (still ? 0.055f : 0.014f) / (1.f + r2 * r2);
+        float tau = strength * (still ? 0.055f : 0.014f) / (1.f + r2 * r2);
+        if(options.reading>0){
+            // Signed mean / RMS distinguishes a sustained fine pan from
+            // oscillatory hand or pulse noise at the very same angular speed.
+            const float coherence=slow/std::sqrt(shortEnergy+.0001f);
+            const float intent=ramp(coherence,.32f,.79f)*ramp(slow,.012f,.060f);
+            const float release=std::max({intent,ramp(active,2.6f,6.f),ramp(speed,1.85f,4.3f)});
+            motionMemory=std::max(release,motionMemory*std::exp(-dt/.035f));
+            const float read=1.f-motionMemory;
+            const float scale=std::clamp(options.reading,1,4)*.25f;
+            // Finite leak even at rest. Releasing the hold starts at the
+            // displayed quaternion, never at a snapped anchor or fixed dead zone.
+            auto delta=XMQuaternionMultiply(rotation,XMQuaternionConjugate(visible));
+            const float error=XMConvertToDegrees(2.f*XMVectorGetX(XMVector3Length(delta)));
+            const float follow=ramp(error,.025f+.025f*scale,.115f+.09f*scale);
+            tau=(.022f+.065f*scale)*read;
+            if(!options.disableHold && still){
+                float hold=read*read*(1.f-follow);
+                tau+=(.035f+.29f*scale*scale)*hold;
+                state.hold=hold>.5f;
+            }
+            tau*=(1.f-follow);
+        }
         if (tau <= 0.0001f || dt <= 0.f) visible = rotation;
         else visible = XMQuaternionNormalize(XMQuaternionSlerp(visible, rotation, dt / (tau + dt)));
         if (still || predictionMs <= 0.f || speed <= 3.f || dt <= 0.f || dt > 0.015f) return visible;
@@ -235,13 +341,24 @@ struct Fusion {
         const auto direction = XMVectorScale(velocity, 1.f / speed);
         const float sustained = std::clamp(XMVectorGetX(XMVector3Dot(rate, direction)), 0.f, speed);
         const float fade = std::clamp((sustained - 3.f) / 8.f, 0.f, 1.f);
-        const float lead = std::min(1.5f, predictionMs * 0.001f * sustained * fade);
+        float lead = std::min(1.5f, predictionMs * 0.001f * sustained * fade);
+        if(options.adaptivePrediction){
+            // Attenuate extrapolation at braking and reversals. Do not
+            // extrapolate across a missing report or against new motion.
+            const float priorSpeed=XMVectorGetX(XMVector3Dot(prior,direction));
+            const float projected=XMVectorGetX(XMVector3Dot(rate,direction));
+            const float continuity=std::clamp(priorSpeed/(active+.0001f),0.f,1.f);
+            const float brake=std::clamp((priorSpeed-projected)*.001f*predictionMs /
+                (dt*(active+1.f)),0.f,1.f);
+            lead*=ramp(continuity,0.f,.75f)*(1.f-.85f*brake)*ramp(sustained,3.f,9.f);
+        }
+        state.leadMs=1000.f*lead/speed;
         const auto delta = XMQuaternionRotationNormal(direction, XMConvertToRadians(lead));
         return XMQuaternionNormalize(XMQuaternionMultiply(delta, visible));
     }
 
     bool update(const unsigned char* frame, Clock::time_point now, ImuSample& state,
-                int predictionMs, int stabilityPercent) {
+                int predictionMs, int stabilityPercent, const TrackingOptions& options={}) {
         float raw[6];
         unsigned tick;
         std::memcpy(raw, frame + 4, sizeof(raw));
@@ -252,7 +369,23 @@ struct Fusion {
         if (length < 0.1f || length > 160) return false;
         auto dps = XMVectorSet(raw[3], raw[4], raw[5], 0);
         const float dt = interval(now, tick);
-        learnBias(dps, length, dt);
+        if(usingBias!=options.savedBias || (usingBias && !mag::detail::same(applied,options.gyroBias))){
+            usingBias=options.savedBias;
+            applied=options.gyroBias;
+            calibrated=usingBias;
+            bias=usingBias?XMLoadFloat3(&applied):XMVectorZero();
+            weight=energy=0; sum=XMVectorZero();
+            quietWindows=0; quietSum=XMVectorZero();
+        }
+        if(refining!=options.refineBias || (refining && (dt<=0 || dt>.015f))){
+            refining=options.refineBias;
+            weight=energy=0; sum=XMVectorZero();
+            quietWindows=0; quietSum=XMVectorZero();
+        }
+        if(!usingBias || refining)learnBias(dps, length, dt);
+        XMStoreFloat3(&state.bias,bias);
+        state.mounted=options.savedMount;
+        state.mount=options.mount;
         const auto rate = XMVectorSubtract(dps, bias);
         auto omega = XMVectorScale(rate, XM_PI / 180.f);
 
@@ -275,7 +408,10 @@ struct Fusion {
         }
         const auto increment = XMQuaternionNormalize(XMVectorSetW(XMVectorScale(omega, 0.5f * dt), 1));
         rotation = XMQuaternionNormalize(XMQuaternionMultiply(increment, rotation));
-        const auto output = stabilize(rate, dt, stabilityPercent * 0.01f, static_cast<float>(predictionMs), state);
+        field(frame,state,dt,XMVectorGetX(XMVector3Length(rate)),options);
+        wizard.add(dps,accel,rotation,state.magRaw,dt);
+        state.calibration=wizard.view();
+        const auto output = stabilize(rate, dt, stabilityPercent * 0.01f, static_cast<float>(predictionMs), state,options);
         // Reflect the sensor's right-handed frame across Z for DirectX's
         // forward +Z camera. The vector part of a quaternion is an axial vector.
         state.x = -XMVectorGetX(output);
@@ -330,11 +466,41 @@ ImuSample Imu::sample() const {
     return state_;
 }
 
+ImuSample Imu::poseSample() const {
+    std::lock_guard lock(mutex_);
+    ImuSample result;
+    static_cast<PoseSample&>(result)=state_;
+    return result;
+}
+
+void Imu::configure(const TrackingOptions& options,const std::wstring& key) {
+    std::lock_guard lock(mutex_);
+    options_=options;
+    deviceKey_=key;
+    ++revision_;
+}
+void Imu::calibrate(CalAction action) {
+    std::lock_guard lock(mutex_);
+    action_=action;
+    ++revision_;
+}
+
 void Imu::run(std::stop_token stop) {
     ImuSample s = sample();
     auto publish = [&] {
         std::lock_guard lock(mutex_);
         state_ = s;
+    };
+    // One blocking overlapped read at a time. The publication path has no
+    // logging, calibration file I/O, UI messages or full HID path copies.
+    auto publishPose=[&]{
+        std::lock_guard lock(mutex_);
+        static_cast<PoseSample&>(state_)=s;
+        state_.magRaw=s.magRaw;state_.magState=s.magState;state_.magCorrection=s.magCorrection;
+        state_.magError=s.magError;state_.magStrength=s.magStrength;state_.magHz=s.magHz;
+        state_.leadMs=s.leadMs;state_.fusionUs=s.fusionUs;state_.hold=s.hold;
+        state_.magFresh=s.magFresh;state_.bias=s.bias;state_.calibration=s.calibration;
+        if(state_.status!=s.status)state_.status=s.status;
     };
     std::condition_variable_any wake;
     std::mutex idle;
@@ -372,12 +538,19 @@ void Imu::run(std::stop_token stop) {
             swprintf_s(detail, L" · %04X:%04X · %uB", port.caps.UsagePage, port.caps.Usage,
                        port.caps.InputReportByteLength);
             s.interfaceName += detail;
+            s.deviceKey=device.path+L"@"+std::to_wstring(port.revision);
             s.connected = true;
             s.gt = device.gt;
             s.biasCalibrated = false;
             s.status = L"等待IMU数据";
             publish();
             Fusion filter;
+            TrackingOptions opts{};
+            unsigned current=~0u;
+            {
+                std::lock_guard lock(mutex_);
+                action_=CalAction::None;
+            }
             bool gotPose = false, requested = false, initiallyOff = false, owned = false;
             // The device can be streaming already, including when the glasses
             // themselves use the IMU. Never disable a pre-existing stream.
@@ -385,6 +558,20 @@ void Imu::run(std::stop_token stop) {
             auto lastValid = Clock::now(), window = lastValid;
             unsigned count = 0;
             while (!stop.stop_requested()) {
+                if(current!=revision_.load(std::memory_order_acquire)){
+                    std::lock_guard lock(mutex_);
+                    current=revision_.load(std::memory_order_relaxed);
+                    const auto& o=options_;
+                    if(o.magnetic!=opts.magnetic || std::memcmp(&o.field,&opts.field,sizeof(o.field)))
+                        filter.heading.reset();
+                    opts=o;
+                    if(!device.gt || deviceKey_!=s.deviceKey || !o.valid()){
+                        opts.savedBias=opts.savedMount=opts.magnetic=false;
+                        static_cast<SensorProfile&>(opts)={};
+                    }
+                    filter.wizard.command(action_,opts.field);
+                    action_=CalAction::None;
+                }
                 Report input;
                 const auto result = port.io(input, false);
                 if (result == Result::failed) break;
@@ -400,19 +587,21 @@ void Imu::run(std::stop_token stop) {
                         publish();
                     } else if (frame[1] == 0x65 && filter.update(frame, now, s,
                             predictionMs_.load(std::memory_order_relaxed),
-                            stabilityPercent_.load(std::memory_order_relaxed))) {
+                            stabilityPercent_.load(std::memory_order_relaxed),opts)) {
+                        s.fusionUs=std::chrono::duration<float,std::micro>(Clock::now()-now).count();
                         if (!gotPose) {
                             gotPose = true;
                             ++s.generation;
                             window = now;
                         }
                         lastValid = now;
+                        if(rawSink_)rawSink_(frame,now,s.generation);
                         ++s.packets;
                         ++count;
                         s.tracking = true;
                         s.lastTick = GetTickCount64();
                         s.receivedAt = now;
-                        s.status = !s.biasCalibrated ? L"跟踪中 · 请静止1秒" :
+                        s.status = !s.biasCalibrated ? (opts.refineBias?L"跟踪中 · 请静止3秒":L"跟踪中 · 请静止1秒") :
                                    s.still ? L"静止跟踪中" : L"姿态跟踪中";
                         double elapsed = std::chrono::duration<double>(now - window).count();
                         if (elapsed >= 0.75) {
@@ -420,7 +609,7 @@ void Imu::run(std::stop_token stop) {
                             window = now;
                             count = 0;
                         }
-                        publish();
+                        publishPose();
                     }
                 }
                 if (now - lastValid < 250ms) continue;
@@ -432,6 +621,9 @@ void Imu::run(std::stop_token stop) {
             }
             if (owned) port.send(0x02);
             s.connected = s.tracking = false;
+            s.calibration={};s.magState=mag::Status::Unavailable;
+            s.magHz=s.magStrength=s.magError=s.magCorrection=s.leadMs=s.fusionUs=0;
+            s.magRaw={};s.magFresh=s.hold=s.biasCalibrated=s.mounted=false;
             s.still = false;
             s.speedDps = 0;
             s.hz = 0;

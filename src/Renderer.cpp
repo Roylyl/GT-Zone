@@ -1,5 +1,6 @@
 #include "Renderer.h"
 
+#include <avrt.h>
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <dxgi1_3.h>
@@ -12,9 +13,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <exception>
 #include <utility>
 
+#pragma comment(lib, "avrt.lib")
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -93,6 +96,42 @@ com_ptr<IDXGIAdapter1> findAdapter(IDXGIFactory2* factory, HMONITOR target) {
     }
 }
 
+// Only the thread driving the glasses enters MMCSS. The controller, sensor
+// reader and unrelated applications keep their normal scheduling policies.
+class RenderPriority {
+    HANDLE task{};
+    int saved=THREAD_PRIORITY_ERROR_RETURN;
+public:
+    RenderPriority()=default;
+    RenderPriority(const RenderPriority&)=delete;
+    RenderPriority& operator=(const RenderPriority&)=delete;
+    void enable(IDXGIDevice* device,RenderStats& stats) {
+        // Relative priority on this device only. Never request absolute or
+        // realtime GPU scheduling. Some drivers ignore or reject this hint.
+        INT before=0,actual=0;
+        if(SUCCEEDED(device->GetGPUThreadPriority(&before)) && before<3)
+            device->SetGPUThreadPriority(3);
+        if(SUCCEEDED(device->GetGPUThreadPriority(&actual)))stats.gpuPriority=actual;
+        DWORD index=0;
+        task=AvSetMmThreadCharacteristicsW(L"Games",&index);
+        if(task){
+            stats.mmcss=true;
+            stats.cpuBoost=AvSetMmThreadPriority(task,AVRT_PRIORITY_HIGH)!=FALSE;
+        }else{
+            auto thread=GetCurrentThread();
+            const int old=GetThreadPriority(thread);
+            if(old<THREAD_PRIORITY_ABOVE_NORMAL && SetThreadPriority(thread,THREAD_PRIORITY_ABOVE_NORMAL)){
+                saved=old;
+                stats.cpuBoost=true;
+            }
+        }
+    }
+    ~RenderPriority(){
+        if(task)AvRevertMmThreadCharacteristics(task);
+        if(saved!=THREAD_PRIORITY_ERROR_RETURN)SetThreadPriority(GetCurrentThread(),saved);
+    }
+};
+
 struct Source {
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
@@ -103,6 +142,9 @@ struct Source {
     SizeInt32 size{}, textureSize{};
     Clock::time_point awaitingFrame{};
     XMFLOAT4X4 transform{};
+    XMFLOAT4X4 world{};
+    com_ptr<ID3D11Buffer> lateConstants;
+    void* upload{};
     unsigned frames{};
     unsigned hz{}, phase{};
 
@@ -186,6 +228,9 @@ struct Source {
             image->GetDesc(&desc);
             textureSize = {int(desc.Width), int(desc.Height)};
         }
+        // One native-size copy protects the last complete desktop when capture
+        // pauses. Close the WGC frame immediately rather than pinning a pool slot
+        // or sampling the surface after it was returned to the compositor.
         D3D11_BOX sourceBox{0, 0, 0, UINT(size.Width), UINT(size.Height), 1};
         context->CopySubresourceRegion(image.get(), 0, 0, 0, 0, texture.get(), 0, &sourceBox);
         ++frames; // Count the texture used by this draw, not discarded WGC buffers.
@@ -212,7 +257,12 @@ struct Renderer::State {
     } mirror;
     winrt::handle frameReady;
     winrt::handle paceTimer;
-    Clock::time_point nextPresent{};
+    Clock::time_point nextPresent{},lastSubmit{};
+    RenderPriority priority;
+    bool prioritize=true;
+    DXGI_FRAME_STATISTICS previousDisplay{};
+    Clock::time_point displayTime{};
+    bool haveDisplayStats{};
     unsigned outputHz=120;
     unsigned timeouts{};
     com_ptr<ID3D11RenderTargetView> color;
@@ -251,7 +301,12 @@ struct Renderer::State {
 #endif
     bool hasScene{};
     bool prepared{}, drawable{};
+    bool lateSupported{true}, nonblocking{true}, retryPresent{};
+    unsigned busyCount{};
+    XMFLOAT4X4 preparedProjection{};
     std::exception_ptr preparationError;
+
+    ~State() { finishUploads(false); }
 
     void createGraphics(HWND window, HWND companion) {
         target = window;
@@ -309,6 +364,10 @@ struct Renderer::State {
             }
         }
 
+        createPipeline();
+    }
+
+    void createPipeline() {
         auto vertex = compile("vs", "vs_5_0"), pixel = compile("ps", "ps_5_0");
         check_hresult(device->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr, vs.put()));
         check_hresult(device->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, ps.put()));
@@ -335,6 +394,9 @@ struct Renderer::State {
         if (!GetClientRect(target, &rc)) winrt::throw_last_error();
         if (rc.right <= 0 || rc.bottom <= 0 || IsIconic(target)) return false;
         if (rc.right == width && rc.bottom == height) return true;
+        haveDisplayStats=false;
+        lastSubmit=nextPresent={};
+        stats.dxgiFps=-1;
         checkSize(rc.right, rc.bottom);
         context->OMSetRenderTargets(0, nullptr, nullptr);
         color = nullptr;
@@ -342,18 +404,9 @@ struct Renderer::State {
         width = rc.right;
         height = rc.bottom;
         check_hresult(chain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, chainFlags));
-        com_ptr<ID3D11Texture2D> back, depthTexture;
+        com_ptr<ID3D11Texture2D> back;
         check_hresult(chain->GetBuffer(0, IID_PPV_ARGS(back.put())));
-        check_hresult(device->CreateRenderTargetView(back.get(), nullptr, color.put()));
-        D3D11_TEXTURE2D_DESC desc{};
-        back->GetDesc(&desc);
-        stats.outputWidth=int(desc.Width);
-        stats.outputHeight=int(desc.Height);
-        desc.Format = DXGI_FORMAT_D32_FLOAT;
-        desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-        desc.MiscFlags = 0;
-        check_hresult(device->CreateTexture2D(&desc, nullptr, depthTexture.put()));
-        check_hresult(device->CreateDepthStencilView(depthTexture.get(), nullptr, depth.put()));
+        createTargets(back.get());
         if (mirror.chain) {
             mirror.color = nullptr;
             check_hresult(mirror.chain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, mirror.flags));
@@ -364,33 +417,145 @@ struct Renderer::State {
         return true;
     }
 
-    void paintTo(ID3D11RenderTargetView* targetView, const D3D11_VIEWPORT& viewport, bool primaryOnly) {
+    void createTargets(ID3D11Texture2D* back) {
+        com_ptr<ID3D11Texture2D> depthTexture;
+        check_hresult(device->CreateRenderTargetView(back, nullptr, color.put()));
+        D3D11_TEXTURE2D_DESC desc{};
+        back->GetDesc(&desc);
+        stats.outputWidth=int(desc.Width);
+        stats.outputHeight=int(desc.Height);
+        desc.Format = DXGI_FORMAT_D32_FLOAT;
+        desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        desc.MiscFlags = 0;
+        check_hresult(device->CreateTexture2D(&desc, nullptr, depthTexture.put()));
+        check_hresult(device->CreateDepthStencilView(depthTexture.get(), nullptr, depth.put()));
+    }
+
+    void beginPass(ID3D11RenderTargetView* targetView, const D3D11_VIEWPORT& viewport) {
         context->RSSetViewports(1, &viewport);
         context->OMSetRenderTargets(1, &targetView, depth.get());
         constexpr float black[4]{0, 0, 0, 1};
         context->ClearRenderTargetView(targetView, black);
         context->ClearDepthStencilView(depth.get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+    }
+
+    void paintTo(ID3D11RenderTargetView* targetView, const D3D11_VIEWPORT& viewport, bool primaryOnly,
+                 bool alreadyCleared=false) {
+        if (!alreadyCleared) beginPass(targetView,viewport);
         const size_t visibleCount = primaryOnly ? 1 : count;
         for (size_t i = 0; i < visibleCount; ++i) {
             auto* view = source[i].view.get();
             if (!view) continue;
-            context->UpdateSubresource(constants.get(), 0, nullptr, &source[i].transform, 0, 0);
+            if (stats.latePose) {
+                // The mirror uses exactly the same matrices, without uploading
+                // again or contending with a previous draw on a shared buffer.
+                auto* cb=source[i].lateConstants.get();
+                context->VSSetConstantBuffers(0,1,&cb);
+            } else context->UpdateSubresource(constants.get(), 0, nullptr, &source[i].transform, 0, 0);
             context->PSSetShaderResources(0, 1, &view);
             context->Draw(4, 0);
+        }
+        if(stats.latePose) {
+            auto* legacy=constants.get();
+            context->VSSetConstantBuffers(0,1,&legacy);
         }
         ID3D11ShaderResourceView* empty = nullptr;
         context->PSSetShaderResources(0, 1, &empty);
         context->OMSetRenderTargets(0, nullptr, nullptr);
     }
 
-    void paint(bool primaryOnly = false) {
-        paintTo(color.get(), {0, 0, float(width), float(height), 0, 1}, primaryOnly);
+    void paint(bool primaryOnly = false, bool alreadyCleared=false) {
+        paintTo(color.get(), {0, 0, float(width), float(height), 0, 1}, primaryOnly,alreadyCleared);
+    }
+
+    XMMATRIX projection(float fov) const {
+        const float aspect=float(width)/float(height);
+        const float vfov=2.f*atanf(tanf(XMConvertToRadians(fov)*0.5f)/aspect);
+        return XMMatrixPerspectiveFovLH(vfov,aspect,0.005f,1000.f);
+    }
+    static XMMATRIX placement(const Source& src,const Plane& p) {
+        if (!(p.width>0 && p.distance>0))
+            throw winrt::hresult_invalid_argument(L"屏幕宽度和距离必须大于零");
+        const auto scale=XMMatrixScaling(p.width,p.width*float(src.size.Height)/float(src.size.Width),1);
+        const auto offset=XMMatrixTranslation(0,0,p.distance) *
+            XMMatrixRotationRollPitchYaw(-XMConvertToRadians(p.pitch),XMConvertToRadians(p.yaw),0);
+        return scale*offset;
+    }
+
+    // Mappings only span the last pose fetch on the render thread. Cancellation
+    // and exceptions also unmap, even if draw() isn't called after preparation.
+    void finishUploads(bool write) noexcept {
+        for(size_t i=0;i<count;++i) {
+            auto& src=source[i];
+            if(!src.upload) continue;
+            if(write)std::memcpy(src.upload,&src.transform,sizeof(src.transform));
+            context->Unmap(src.lateConstants.get(),0);
+            src.upload=nullptr;
+        }
+    }
+    bool prepareUploads() {
+        D3D11_BUFFER_DESC cb{};
+        cb.ByteWidth=sizeof(XMFLOAT4X4);
+        cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        cb.Usage=D3D11_USAGE_DYNAMIC;
+        cb.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
+        for(size_t i=0;i<count;++i) {
+            auto& src=source[i];
+            if(!src.view) continue;
+            if(!src.lateConstants && FAILED(device->CreateBuffer(&cb,nullptr,src.lateConstants.put())))return false;
+            D3D11_MAPPED_SUBRESOURCE map{};
+            if(FAILED(context->Map(src.lateConstants.get(),0,D3D11_MAP_WRITE_DISCARD,0,&map))) return false;
+            src.upload=map.pData;
+        }
+        return true;
+    }
+    void prepareGeometry(float fov,const std::vector<Plane>& planes) {
+        if(planes.size()!=count || !(fov>0 && fov<180))
+            throw winrt::hresult_invalid_argument(L"视场角或屏幕数量不正确");
+        XMStoreFloat4x4(&preparedProjection,projection(fov));
+        for(size_t i=0;i<count;++i)
+            if(source[i].view)XMStoreFloat4x4(&source[i].world,placement(source[i],planes[i]));
+        if(!prepareUploads()){
+            finishUploads(false);
+            lateSupported=false;
+            return;
+        }
+        beginPass(color.get(),{0,0,float(width),float(height),0,1});
+        stats.latePose=true;
+    }
+
+    // Present() returning S_OK is a submission. Only expose a second rate
+    // if DXGI reports an advancing flip counter for the actual GT swap chain.
+    void sampleDisplay(Clock::time_point now) {
+        DXGI_FRAME_STATISTICS current{};
+        stats.dxgiFps=-1;
+        if(FAILED(chain->GetFrameStatistics(&current)) || !current.PresentRefreshCount){
+            haveDisplayStats=false;
+            return;
+        }
+        if(haveDisplayStats){
+            const double elapsed=std::chrono::duration<double>(now-displayTime).count();
+            const unsigned flips=current.PresentCount-previousDisplay.PresentCount;
+            const unsigned refreshes=current.PresentRefreshCount-previousDisplay.PresentRefreshCount;
+            if(elapsed>0 && refreshes && flips<=refreshes+1 && refreshes/elapsed<outputHz*1.25)
+                stats.dxgiFps=flips/elapsed;
+        }
+        displayTime=now;
+        previousDisplay=current;
+        haveDisplayStats=true;
     }
 
     void presentMirror() {
         RECT rc{};
         if (!mirror.chain || !IsWindowVisible(mirror.window) || IsIconic(mirror.window) ||
             !GetClientRect(mirror.window, &rc) || rc.right <= 0 || rc.bottom <= 0) return;
+        // In a frame overrun leave the remaining GPU time for the headset.
+        // No lower resolution or lower GT refresh rate is substituted.
+        if(prioritize && stats.waitable && nextPresent!=Clock::time_point{} &&
+           Clock::now()+std::chrono::microseconds(1200)>=nextPresent){
+            ++stats.mirrorDeferred;
+            return;
+        }
         // Never wait for the companion's refresh cycle or queue an old pose.
         if (mirror.ready && !mirror.permit) {
             auto result = WaitForSingleObject(mirror.ready.get(), 0);
@@ -412,16 +577,27 @@ struct Renderer::State {
 
     // Do potentially blocking work before sampling the head pose. Keep the
     // wait bounded so a lost output cannot hang cancellation or reconnection.
-    void prepare() {
+    void prepare(bool late=false) {
+        stats.presented=stats.latePose=false;
+        stats.submittedAt={};
+        stats.intervalMs=stats.presentCpuMs=stats.waitMs=stats.captureMs=-1;
         drawable = resize();
         if (!drawable) {
             Sleep(30);
             return;
         }
-        if (stats.waitable) {
+        const auto waitStart=Clock::now();
+        // A nonblocking Present which didn't submit anything has not used up
+        // the current waitable-chain permit. Still pace retries at the GT rate.
+        if (stats.waitable && !std::exchange(retryPresent,false)) {
             const DWORD result = WaitForSingleObject(frameReady.get(), 50);
             if (result == WAIT_OBJECT_0) timeouts = 0;
             else if (result != WAIT_TIMEOUT || ++timeouts >= 3) stats.waitable = false;
+            else if(late && lateSupported) {
+                drawable=false;
+                ++stats.skipped;
+                return; // no queue space; don't then block with a sampled pose
+            }
             // Present(1) still paces the ordinary path even after a wait failure.
         }
         // Mixed-refresh DWM can pace a window on the faster laptop panel.
@@ -430,6 +606,12 @@ struct Renderer::State {
         auto now=Clock::now();
         auto period=std::chrono::nanoseconds(1000000000LL/outputHz);
         if(nextPresent==Clock::time_point{} || now>nextPresent+period)nextPresent=now;
+        // The flip queue can already have spent an entire refresh waiting.
+        // Re-align after a late permit and avoid following it with a second
+        // timer wait. Preserve the cap on a faster mixed-refresh desktop.
+        if(prioritize && stats.waitable &&
+           (now>nextPresent+period/2 || (now-waitStart>=period*9/10 && nextPresent>now)))
+            nextPresent=now;
         auto remaining=nextPresent-now;
         if(remaining>std::chrono::microseconds(500) && paceTimer){
             LARGE_INTEGER due{};
@@ -438,6 +620,8 @@ struct Renderer::State {
                 WaitForSingleObject(paceTimer.get(),30);
         }
         nextPresent+=period;
+        const auto captureStart=Clock::now();
+        stats.waitMs=hostMs(captureStart-waitStart);
         for (size_t i = 0; i < count; ++i) {
             auto& src = source[i];
             // Keep head tracking at the GT rate. Only reuse the desktop
@@ -453,6 +637,22 @@ struct Renderer::State {
                     throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_TIMEOUT), L"未收到虚拟屏画面，请确认已扩展桌面");
             }
         }
+        stats.captureMs=hostMs(Clock::now()-captureStart);
+    }
+
+    void drawScene(FXMVECTOR orientation, float fov, const std::vector<Plane>& planes) {
+        if (!(XMVectorGetX(XMQuaternionLengthSq(orientation)) > 1e-8f))
+            throw winrt::hresult_invalid_argument(L"头部姿态无效");
+        auto view = XMMatrixRotationQuaternion(XMQuaternionConjugate(XMQuaternionNormalize(orientation)));
+        auto proj=stats.latePose?XMLoadFloat4x4(&preparedProjection):projection(fov);
+        for (size_t i = 0; i < count; ++i) {
+            auto& src = source[i];
+            if (!src.view) continue;
+            auto world=stats.latePose?XMLoadFloat4x4(&src.world):placement(src,planes[i]);
+            XMStoreFloat4x4(&src.transform, world * view * proj);
+        }
+        if(stats.latePose)finishUploads(true);
+        paint(false,stats.latePose);
     }
 
     void frame(float x, float y, float z, float w, float fov, const std::vector<Plane>& planes) {
@@ -461,40 +661,47 @@ struct Renderer::State {
         if (planes.size() != count || !(fov > 0 && fov < 180))
             throw winrt::hresult_invalid_argument(L"视场角或屏幕数量不正确");
         if (!drawable) return;
-        auto orientation = XMVectorSet(x, y, z, w);
-        if (!(XMVectorGetX(XMQuaternionLengthSq(orientation)) > 1e-8f))
-            throw winrt::hresult_invalid_argument(L"头部姿态无效");
-        auto view = XMMatrixRotationQuaternion(XMQuaternionConjugate(XMQuaternionNormalize(orientation)));
-        float aspect = float(width) / float(height);
-        float vfov = 2.f * atanf(tanf(XMConvertToRadians(fov) * 0.5f) / aspect);
-        auto projection = XMMatrixPerspectiveFovLH(vfov, aspect, 0.005f, 1000.f);
-        for (size_t i = 0; i < count; ++i) {
-            auto& src = source[i];
-            if (!src.view) continue;
-            const auto& p = planes[i];
-            if (!(p.width > 0 && p.distance > 0))
-                throw winrt::hresult_invalid_argument(L"屏幕宽度和距离必须大于零");
-            auto scale = XMMatrixScaling(p.width, p.width * float(src.size.Height) / float(src.size.Width), 1);
-            auto placement = XMMatrixTranslation(0, 0, p.distance) *
-                XMMatrixRotationRollPitchYaw(-XMConvertToRadians(p.pitch), XMConvertToRadians(p.yaw), 0);
-            XMStoreFloat4x4(&src.transform, scale * placement * view * projection);
-        }
-        paint();
+        drawScene(XMVectorSet(x,y,z,w),fov,planes);
 #ifdef GT_ZONE_MOTION
         capturePixel();
 #endif
         hasScene = true;
-        stats.submittedAt=Clock::now();
         // The waitable queue and the GT deadline have already paced this frame.
         // Avoid a second wait on the laptop panel's refresh cycle.
-        auto hr = chain->Present(stats.waitable && paceTimer ? 0 : 1, 0);
+        const bool paced=stats.waitable && paceTimer;
+        const bool tryNow=stats.latePose && paced && nonblocking;
+        stats.submittedAt=Clock::now();
+        auto hr=chain->Present(paced?0:1,tryNow?DXGI_PRESENT_DO_NOT_WAIT:0);
+        if(tryNow && (hr==DXGI_ERROR_INVALID_CALL || hr==DXGI_ERROR_UNSUPPORTED)){
+            nonblocking=false;
+            hr=chain->Present(0,0);
+        }
+        stats.presentCpuMs=hostMs(Clock::now()-stats.submittedAt);
+        if(tryNow && hr==DXGI_ERROR_WAS_STILL_DRAWING) {
+            ++stats.skipped;
+            retryPresent=true;
+            if(++busyCount>=2)nonblocking=false; // guarantee forward progress
+            return;
+        }
+        busyCount=0;
         check_hresult(hr);
-        if (hr == DXGI_STATUS_OCCLUDED) Sleep(30);
-        else ++rendered;
+        stats.presented=hr==S_OK;
+        if(stats.presented){
+            ++rendered;
+            if(lastSubmit!=Clock::time_point{}){
+                stats.intervalMs=hostMs(stats.submittedAt-lastSubmit);
+                if(stats.intervalMs>1500./outputHz)++stats.stalls;
+            }
+            lastSubmit=stats.submittedAt;
+        }else if(hr==DXGI_STATUS_OCCLUDED){
+            lastSubmit={};
+            Sleep(30);
+        }
         presentMirror();
         const auto now = Clock::now();
         const double seconds = std::chrono::duration<double>(now - sampleTime).count();
         if (seconds >= 1) {
+            sampleDisplay(now);
             stats.fps = rendered / seconds;
             stats.mirrorFps = mirror.rendered / seconds;
             mirror.rendered = 0;
@@ -512,7 +719,7 @@ Renderer::Renderer() = default;
 Renderer::~Renderer() = default;
 
 bool Renderer::start(HWND target, const std::vector<HMONITOR>& sources, std::wstring& error,
-                     unsigned outputHz,const std::vector<unsigned>& sourceHz, HWND mirror) {
+                     unsigned outputHz,const std::vector<unsigned>& sourceHz, HWND mirror, bool prioritizeGT) {
     stop();
     error.clear();
     if (!IsWindow(target) || sources.empty() || sources.size() > RenderStats::maxScreens) {
@@ -542,6 +749,8 @@ bool Renderer::start(HWND target, const std::vector<HMONITOR>& sources, std::wst
             src.phase=next->outputHz-src.hz;
             next->source[i].open(sources[i], next->bridge);
         }
+        next->prioritize=prioritizeGT;
+        if(next->prioritize)next->priority.enable(next->device.as<IDXGIDevice>().get(),next->stats);
         next->sampleTime = Clock::now();
         state = std::move(next);
         return true;
@@ -558,6 +767,18 @@ void Renderer::waitForFrame() noexcept {
     catch (...) { state->preparationError = std::current_exception(); }
 }
 
+void Renderer::waitForFrame(float horizontalFovDeg,const std::vector<Plane>& planes) noexcept {
+    if(!state || state->prepared)return;
+    state->prepared=true;
+    try {
+        state->prepare(true);
+        if(state->drawable && state->lateSupported)state->prepareGeometry(horizontalFovDeg,planes);
+    } catch (...) {
+        state->finishUploads(false);
+        state->preparationError=std::current_exception();
+    }
+}
+
 bool Renderer::draw(float x, float y, float z, float w, float horizontalFovDeg,
                     const std::vector<Plane>& planes, std::wstring& error) {
     error.clear();
@@ -569,6 +790,7 @@ bool Renderer::draw(float x, float y, float z, float w, float horizontalFovDeg,
         state->frame(x, y, z, w, horizontalFovDeg, planes);
         return true;
     } catch (...) {
+        state->finishUploads(false);
         error = describeError(L"捕获或渲染");
         return false;
     }
@@ -579,6 +801,7 @@ RenderStats Renderer::stats() const { return state ? state->stats : RenderStats{
 void Renderer::stop() { state.reset(); }
 
 #ifdef GT_ZONE_MOTION
+#include "../tests/RenderParity.inl"
 bool Renderer::samplePixel(unsigned& rgb){
     if(!state || state->samples<State::probeDepth)return false;
     auto* texture=state->pixel[state->samples%State::probeDepth].get();

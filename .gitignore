@@ -40,6 +40,8 @@ GT-Zone.csv
 GT-Zone.previous.csv
 GT-Zone-????????-??????.csv
 ObservedGT.bin
+*.gtim
+sensors.gtz
 *.log
 *.dmp
 *.mdmp

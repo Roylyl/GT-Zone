@@ -1,5 +1,6 @@
 #include "Imu.h"
 #include "Pose.h"
+#include "ImuTrace.h"
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
@@ -13,8 +14,9 @@
 // Build this optional standalone probe without linking Imu.cpp separately.
 #include "../src/Imu.cpp"
 #include "Camera.h"
+#include "ImuReplay.inl"
 
-bool turns() {
+bool turns(const TrackingOptions& options={}) {
     // The GT can be pitched down at recenter. Generate a turn around gravity,
     // not around the Y axis of the tilted IMU. Exercise the full HID decoder.
     const auto vertical = XMVector3Normalize(XMVectorSet(.05f,.93f,.37f,0));
@@ -28,6 +30,9 @@ bool turns() {
     s.generation=1;
     float maxRoll=0, maxPitch=0, maxReturn=0, maxHeading=0;
     unsigned n=0;
+    // Both pipelines see three seconds at rest. The refined bias estimator
+    // requires two complete quiet windows before a recenter is meaningful.
+    constexpr unsigned restingSamples=1501;
     auto run=[&](float speed, int steps) {
         auto gyro=XMVectorSubtract(bias,XMVectorScale(vertical,speed));
         float values[]={XMVectorGetX(accel),XMVectorGetY(accel),XMVectorGetZ(accel),
@@ -39,17 +44,17 @@ bool turns() {
             unsigned tick=20*n;
             std::memcpy(frame+40,&tick,sizeof(tick));
             s.receivedAt=start+std::chrono::milliseconds(n*2);
-            if(!f.update(frame,s.receivedAt,s,15,100))return pose::Angles{999,999,999};
+            if(!f.update(frame,s.receivedAt,s,15,100,options))return pose::Angles{999,999,999};
             s.lastTick=GetTickCount64();
             a=pose::angles(camera.read(s));
-            if(n>500){
+            if(n>=restingSamples){
                 maxRoll=std::max(maxRoll,fabsf(a.roll));
                 maxPitch=std::max(maxPitch,fabsf(a.pitch));
             }
         }
         return a;
     };
-    run(0,501);
+    run(0,restingSamples);
     if(!s.biasCalibrated)return false;
     camera.recenter();
     run(0,5);
@@ -124,17 +129,54 @@ int replay() {
 #endif
 
 int wmain(int argc, wchar_t** argv) {
-    const int seconds = argc > 1 ? std::clamp(_wtoi(argv[1]), 2, 300) : 5;
     _setmode(_fileno(stdout), _O_U8TEXT);
 #ifdef GT_ZONE_IMU_REPLAY
-    if (argc > 1 && wcscmp(argv[1], L"--replay") == 0) return replay()==0 && turns() ? 0 : 1;
+    if (argc > 1 && wcscmp(argv[1], L"--replay") == 0) {
+        if(argc==3 || (argc==4&&!wcscmp(argv[3],L"--stationary")))return playback::fromFile(argv[2],argc==4);
+        if(argc!=2)return 2;
+        const bool legacy=replay()==0 && turns();
+        wprintf(L"%ls legacy IMU regression\n",legacy?L"PASS":L"FAIL");
+        const bool upgraded=turns(playback::study());
+        wprintf(L"%ls updated recenter regression\n",upgraded?L"PASS":L"FAIL");
+        return playback::suite()==0 && legacy && upgraded ? 0 : 1;
+    }
 #endif
+    const bool record=argc>1 && wcscmp(argv[1],L"--record")==0;
+    const bool reopen=!record && argc==3 && wcscmp(argv[2],L"--reopen")==0;
+    int seconds=record?60:5;
+    bool valid=record?(argc==3||argc==4):(argc<=2||reopen);
+    if(valid && (record?argc==4:argc>1)) {
+        const auto arg=argv[record?3:1];
+        wchar_t* end=nullptr;
+        seconds=wcstol(arg,&end,10);
+        valid=end!=arg && !*end && seconds>=2 && seconds<=86400;
+    }
+    if(!valid){
+        wprintf(L"ImuProbe [seconds [--reopen]] | --record new.gtim [seconds] | --replay [file.gtim [--stationary]]\n"
+                L"Use --stationary only for known stationary recordings.\n");
+        return 2;
+    }
+    trace::Writer capture;
     Imu reader;
+    if(record) {
+        if(!capture.create(argv[2])){
+            wprintf(L"Cannot create a new recording. Use an unused, writable path.\n");
+            return 2;
+        }
+        reader.setRawSink([&](const unsigned char* data,trace::Time t,unsigned generation){
+            capture.push(data,t,generation);
+        });
+    }
     reader.start();
     unsigned generation = 0;
     bool continuous = true;
     for (int i = 1; i <= seconds; ++i) {
         Sleep(1000);
+        if(record&&!capture.drain()){
+            reader.stop();
+            wprintf(L"Recording incomplete. Write failure or buffer overflow.\n");
+            return 2;
+        }
         auto s = reader.sample();
         const auto age = s.lastTick ? GetTickCount64() - s.lastTick : ~0ULL;
         if (i == 1 || s.generation != generation)
@@ -142,8 +184,9 @@ int wmain(int argc, wchar_t** argv) {
         pose::Quaternion q{s.x, s.y, s.z, s.w};
         auto a = pose::angles(q);
         wprintf(L"%3ds | %ls | #%u %llu packets %.1f Hz | age %llu ms | yaw %+.2f pitch %+.2f roll %+.2f"
-                L" | %.2f dps still=%d\n", i, s.status.c_str(), s.generation, s.packets, s.hz, age,
-                a.yaw, a.pitch, a.roll, s.speedDps, s.still);
+                L" | %.2f dps still=%d | mag raw %.3f %.3f %.3f @ %.1f Hz\n",
+                i,s.status.c_str(),s.generation,s.packets,s.hz,age,a.yaw,a.pitch,a.roll,s.speedDps,s.still,
+                s.magRaw.x,s.magRaw.y,s.magRaw.z,s.magHz);
         fflush(stdout);
         if (i > 1) {
             auto norm = s.x*s.x + s.y*s.y + s.z*s.z + s.w*s.w;
@@ -153,7 +196,17 @@ int wmain(int argc, wchar_t** argv) {
         generation = s.generation;
     }
     reader.stop();
-    if (argc > 2 && wcscmp(argv[2], L"--reopen") == 0) {
+    if (record) {
+        if(!capture.finish()){
+            wprintf(L"Recording incomplete. No reports or write error.\n");
+            return 2;
+        }
+        // Disconnections are valid test data. Generation boundaries are
+        // carried by the file rather than treated as a recording failure.
+        wprintf(L"Saved %llu GTIM reports to %ls\n",capture.count(),argv[2]);
+        return 0;
+    }
+    if (reopen) {
         auto before = reader.sample();
         reader.start();
         Sleep(1700);

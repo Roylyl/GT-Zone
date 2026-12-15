@@ -1,14 +1,15 @@
 #pragma once
 #include <DirectXMath.h>
 #include <atomic>
+#include <functional>
+#include "Tracking.h"
 #include <chrono>
 #include <mutex>
 #include <string>
 #include <thread>
 
-struct ImuSample {
+struct PoseSample {
     bool connected{}, tracking{}, gt{};
-    std::wstring device, interfaceName, status;
     double hz{};
     unsigned long long packets{}, lastTick{}; // Host GetTickCount64 timestamp of the last valid IMU report.
     float x{}, y{}, z{}, w{1}; // Display pose, including any prediction.
@@ -20,10 +21,21 @@ struct ImuSample {
     bool still{};
     float speedDps{};
     std::chrono::steady_clock::time_point receivedAt{};
+    bool mounted{};
+    DirectX::XMFLOAT4 mount{0,0,0,1};
     bool liveGT() const {
         return gt && connected && tracking && lastTick &&
             std::chrono::steady_clock::now()-receivedAt<std::chrono::milliseconds(350);
     }
+};
+
+struct ImuSample : PoseSample {
+    std::wstring device, interfaceName, status, deviceKey;
+    DirectX::XMFLOAT3 magRaw{}, bias{};
+    mag::Status magState{};
+    float magCorrection{}, magError{}, magStrength{}, magHz{}, leadMs{}, fusionUs{};
+    bool hold{}, magFresh{};
+    CalView calibration{};
 };
 
 class Imu {
@@ -33,10 +45,20 @@ public:
     void stop();
     void setTuning(int predictionMs, int stabilityPercent);
     ImuSample sample() const;
+    ImuSample poseSample() const;
+    void configure(const TrackingOptions& options, const std::wstring& deviceKey = {});
+    void calibrate(CalAction action);
+    using RawSink=std::function<void(const unsigned char*,std::chrono::steady_clock::time_point,unsigned)>;
+    void setRawSink(RawSink sink) { if(!thread_.joinable()) rawSink_=std::move(sink); }
 private:
     void run(std::stop_token stop);
     mutable std::mutex mutex_;
     ImuSample state_;
+    RawSink rawSink_;
+    TrackingOptions options_;
+    std::wstring deviceKey_;
+    CalAction action_{};
+    std::atomic<unsigned> revision_{};
     std::atomic<int> predictionMs_{6}, stabilityPercent_{65};
     std::jthread thread_;
 };

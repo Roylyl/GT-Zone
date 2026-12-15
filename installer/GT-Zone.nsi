@@ -124,6 +124,8 @@ Section "GT-Zone" Main
     CreateDirectory "${MENU_DIR}"
   !endif
   File "/oname=GT-Zone.exe" "${APP_FILE}"
+  File "/oname=Microsoft.WindowsAppRuntime.Bootstrap.dll" "${BOOTSTRAP_FILE}"
+  File "..\LICENSES\WindowsAppSDK.txt"
   File "..\LICENSE"
   File "..\LICENSES\RayNeo-SDK-MIT.txt"
   File "..\LICENSES\Screen-XREAL-1S-MIT.txt"
@@ -155,6 +157,8 @@ Section "Uninstall"
   IfErrors 0 +3
     SetErrorLevel 4
     Abort "$(GTUninstallError)"
+  Delete "$INSTDIR\Microsoft.WindowsAppRuntime.Bootstrap.dll"
+  Delete "$INSTDIR\WindowsAppSDK.txt"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\RayNeo-SDK-MIT.txt"
   Delete "$INSTDIR\Screen-XREAL-1S-MIT.txt"

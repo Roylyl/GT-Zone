@@ -5,6 +5,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath "$PSScriptRoot\..").Path
 $AppFile = (Resolve-Path -LiteralPath $AppFile).Path
+$bootstrap = Join-Path (Split-Path -LiteralPath $AppFile) 'Microsoft.WindowsAppRuntime.Bootstrap.dll'
+if (!(Test-Path -LiteralPath $bootstrap -PathType Leaf)) { throw '缺少Windows App Runtime引导组件，请重新运行build.ps1 app。' }
 $version = (Get-Item -LiteralPath $AppFile).VersionInfo.ProductVersion
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'GT-Zone.exe版本号无效。' }
 
@@ -69,7 +71,7 @@ try {
     }
 } finally { $icon.Dispose() }
 
-$defines += @("/DVERSION=$version", "/DPLUGIN_DIR=$(Split-Path $plugin)", "/DAPP_FILE=$AppFile", "/DART_DIR=$art", "/DSETUP_FILE=$out")
+$defines += @("/DVERSION=$version", "/DPLUGIN_DIR=$(Split-Path $plugin)", "/DAPP_FILE=$AppFile", "/DBOOTSTRAP_FILE=$bootstrap", "/DART_DIR=$art", "/DSETUP_FILE=$out")
 & $compiler /V2 /INPUTCHARSET UTF8 @defines "$root\installer\GT-Zone.nsi" | Out-Host
 if ($LASTEXITCODE) { throw "NSIS编译失败，退出码$LASTEXITCODE。" }
 if (!(Test-Path -LiteralPath $out -PathType Leaf)) { throw "安装包没有生成。" }

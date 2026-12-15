@@ -16,7 +16,7 @@ class Journal {
     wstring path,previous;
     std::unique_ptr<FILE,decltype(&fclose)> file{nullptr,fclose};
     long bytes{};
-    ULONGLONG nextMirrorLog{};
+    ULONGLONG nextMirrorLog{},nextTrackingLog{};
     void append(std::string_view data) {
         if(!file)return;
         if(fwrite(data.data(),1,data.size(),file.get())!=data.size() || fflush(file.get())!=0){
@@ -57,7 +57,7 @@ public:
         if(dir.empty())return;
         path=dir+L"\\GT-Zone.csv";previous=dir+L"\\GT-Zone.previous.csv";
         open();
-        event("app",L"GT-Zone 1.0.0启动");
+        event("app",L"GT-Zone 1.1.0启动");
     }
     void event(std::string_view type,const wstring& detail){
         if(ready())row(type,detail,std::string(std::count(header.begin(),header.end(),',')-3,','));
@@ -74,6 +74,15 @@ public:
             r.outputWidth,r.outputHeight,r.captureFps[2],r.captureFps[3],r.widths[2],r.heights[2],
             r.widths[3],r.heights[3],int(r.waitable),cfg.prediction,cfg.stability,int(s.still),
             d.live?d.hidToSubmit:-1,s.packets));
+        if(s.liveGT() && GetTickCount64()>=nextTrackingLog){
+            auto timing=[](const LatencySummary& t){
+                return t.count?std::format(L"{:.3f}/{:.3f}/{:.3f}",t.p50,t.p95,t.p99):L"-";};
+            event("tracking",std::format(L"hold={} lead_ms={:.2f} fusion_us={:.2f} mag={} mag_hz={:.1f} yaw_error_deg={:.3f} correction_deg={:.3f} late={} skipped={} P50/P95/P99_ms HID_to_Present={} Present={} wait={} capture={} interval={} mmcss={} cpu_boost={} gpu_priority={} dxgi_fps={:.2f} stalls={} mirror_deferred={}",
+                s.hold,s.leadMs,s.fusionUs,int(s.magState),s.magHz,s.magError,s.magCorrection,
+                r.latePose,r.skipped,timing(d.submitMs),timing(d.presentMs),timing(d.waitMs),timing(d.captureMs),
+                timing(d.intervalMs),r.mmcss,r.cpuBoost,r.gpuPriority,r.dxgiFps,r.stalls,r.mirrorDeferred));
+            nextTrackingLog=GetTickCount64()+1000;
+        }
         if (d.live && cfg.output==OutputMode::Both && GetTickCount64()>=nextMirrorLog) {
             event("mirror",std::format(L"实屏 {:.1f}fps",r.mirrorFps));
             nextMirrorLog=GetTickCount64()+1000;
