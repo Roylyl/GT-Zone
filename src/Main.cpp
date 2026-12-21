@@ -605,6 +605,7 @@ struct Console {
         }
     }
     void closeOutput() {
+        hotkeys.release();mapped=true;
         router.stop();windowNoticeUntil=0;
         auto old=view;view=nullptr;dest={};
         if(mirror){DestroyWindow(mirror);mirror=nullptr;}
@@ -657,7 +658,7 @@ struct Console {
     }
     void stop(){
         if(running&&!stopping){
-            stopping=true;router.stop();session.stop();journal.event("stop",L"停止虚拟屏，移回窗口");invalidate();
+            stopping=true;hotkeys.release();mapped=true;router.stop();session.stop();journal.event("stop",L"停止虚拟屏，移回窗口");invalidate();
         }
     }
     void launch() {
@@ -858,7 +859,7 @@ struct Console {
             nextDisplayRetry=now+2500;
             refreshTopology();
         }
-        mapped=hotkeys.captureKeys(running && diag.live && !stopping && session.capture.available(),journal);
+        mapped=hotkeys.update(main,running && diag.live && !stopping && view,session.capture.available(),journal);
         if(running)logCapture();
         if(canRecover()){
             if(diag.live && startupWindows.armed && primaryA() &&
@@ -1023,6 +1024,7 @@ struct Console {
             // The updater can reach a hidden console without a close prompt.
             quit();return 1;
         case WM_HOTKEY:
+            if(!running || stopping || !diag.live || !view)return 0;
             if(w==1)recenter();
             if(w==2){
                 bool show=!IsWindowVisible(main) || IsIconic(main);
@@ -1042,7 +1044,7 @@ struct Console {
         case openView:return (LRESULT)openOutput(*(ViewRequest*)l);
         case closeView:closeOutput();return 0;
         case finished:
-            mapped=hotkeys.captureKeys(false,journal);
+            hotkeys.release();mapped=true;
             logCapture();
             startupWindows={};
             session.join();running=stopping=waiting=false;layoutDraft.clear();diag=session.diagnostics();refreshTopology();
@@ -1135,7 +1137,6 @@ struct Console {
         nativeActive=beginNative(*this);
 #endif
         checkAutomatically(GetTickCount64());
-        mapped=hotkeys.bind(main,journal);
         session.imu.setTuning(cfg.prediction,cfg.stability);session.imu.start();
         SetTimer(main,refresh,100,nullptr);ShowWindow(main,SW_SHOW);
         if(!IsWindowVisible(main))ShowWindow(main,SW_SHOW);

@@ -1,0 +1,109 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+		010000000000000000000001 = {isa = PBXProject;
+			attributes = { BuildIndependentTargetsInParallel = 1; LastUpgradeCheck = 1600; };
+			buildConfigurationList = 010000000000000000000005;
+			developmentRegion = "zh-Hans";
+			knownRegions = ("zh-Hans", "zh-Hant", en, Base);
+			mainGroup = 010000000000000000000002;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 010000000000000000000003;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (010000000000000000000004,);
+		};
+		010000000000000000000002 = {isa = PBXGroup; children = (
+			020000000000000000000001, 020000000000000000000002, 020000000000000000000003,
+			020000000000000000000004, 020000000000000000000005, 020000000000000000000006,
+			020000000000000000000007, 010000000000000000000003,
+		); sourceTree = "<group>"; };
+		010000000000000000000003 = {isa = PBXGroup; children = (020000000000000000000008,); name = Products; sourceTree = "<group>"; };
+		010000000000000000000004 = {isa = PBXNativeTarget;
+			buildConfigurationList = 010000000000000000000006;
+			buildPhases = (030000000000000000000001, 030000000000000000000002, 030000000000000000000003,);
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (020000000000000000000001, 020000000000000000000002,
+				020000000000000000000003, 020000000000000000000004,);
+			name = "GT-Zone";
+			productName = "GT-Zone";
+			productReference = 020000000000000000000008;
+			productType = "com.apple.product-type.application";
+		};
+		010000000000000000000005 = {isa = XCConfigurationList; buildConfigurations = (040000000000000000000001, 040000000000000000000002,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		010000000000000000000006 = {isa = XCConfigurationList; buildConfigurations = (040000000000000000000003, 040000000000000000000004,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		020000000000000000000001 = {isa = PBXFileSystemSynchronizedRootGroup; path = App; sourceTree = "<group>"; };
+		020000000000000000000002 = {isa = PBXFileSystemSynchronizedRootGroup; path = Tracking; sourceTree = "<group>"; };
+		020000000000000000000003 = {isa = PBXFileSystemSynchronizedRootGroup; path = Displays; sourceTree = "<group>"; };
+		020000000000000000000004 = {isa = PBXFileSystemSynchronizedRootGroup; path = Graphics; sourceTree = "<group>"; };
+		020000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Bridge.h; sourceTree = "<group>"; };
+		020000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = text; path = ../LICENSE; sourceTree = "<group>"; };
+		020000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = folder; path = ../src/donation; sourceTree = "<group>"; };
+		020000000000000000000008 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "GT-Zone.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		030000000000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		030000000000000000000002 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		030000000000000000000003 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (030000000000000000000004, 030000000000000000000005,); runOnlyForDeploymentPostprocessing = 0; };
+		030000000000000000000004 = {isa = PBXBuildFile; fileRef = 020000000000000000000006; };
+		030000000000000000000005 = {isa = PBXBuildFile; fileRef = 020000000000000000000007; };
+		040000000000000000000001 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {
+			CLANG_ENABLE_MODULES = YES;
+			CLANG_CXX_LANGUAGE_STANDARD = "c++20";
+			CLANG_ENABLE_OBJC_ARC = YES;
+			MACOSX_DEPLOYMENT_TARGET = 14.0;
+			SDKROOT = macosx;
+			SWIFT_VERSION = 5.0;
+			SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+			GCC_OPTIMIZATION_LEVEL = 0;
+			SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			ONLY_ACTIVE_ARCH = YES;
+		}; };
+		040000000000000000000003 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {
+			CODE_SIGN_IDENTITY = "-";
+			CODE_SIGN_STYLE = Manual;
+			CURRENT_PROJECT_VERSION = 1;
+			ENABLE_HARDENED_RUNTIME = YES;
+			GENERATE_INFOPLIST_FILE = YES;
+			HEADER_SEARCH_PATHS = ("$(inherited)", "$(SRCROOT)/Tracking",);
+			INFOPLIST_FILE = Info.plist;
+			INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+			INFOPLIST_KEY_NSHighResolutionCapable = YES;
+			MARKETING_VERSION = 2.0.0;
+			OTHER_LDFLAGS = ("$(inherited)", "-framework", IOKit, "-framework", ApplicationServices,);
+			PRODUCT_BUNDLE_IDENTIFIER = "top.roylyl.GT-Zone";
+			PRODUCT_NAME = "$(TARGET_NAME)";
+			SWIFT_OBJC_BRIDGING_HEADER = Bridge.h;
+		}; };
+		040000000000000000000002 = {isa = XCBuildConfiguration; name = Release; buildSettings = {
+			CLANG_ENABLE_MODULES = YES;
+			CLANG_CXX_LANGUAGE_STANDARD = "c++20";
+			CLANG_ENABLE_OBJC_ARC = YES;
+			MACOSX_DEPLOYMENT_TARGET = 14.0;
+			SDKROOT = macosx;
+			SWIFT_VERSION = 5.0;
+			SWIFT_COMPILATION_MODE = wholemodule;
+			SWIFT_OPTIMIZATION_LEVEL = "-O";
+			DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+		}; };
+		040000000000000000000004 = {isa = XCBuildConfiguration; name = Release; buildSettings = {
+			CODE_SIGN_IDENTITY = "-";
+			CODE_SIGN_STYLE = Manual;
+			CURRENT_PROJECT_VERSION = 1;
+			ENABLE_HARDENED_RUNTIME = YES;
+			GENERATE_INFOPLIST_FILE = YES;
+			HEADER_SEARCH_PATHS = ("$(inherited)", "$(SRCROOT)/Tracking",);
+			INFOPLIST_FILE = Info.plist;
+			INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+			INFOPLIST_KEY_NSHighResolutionCapable = YES;
+			MARKETING_VERSION = 2.0.0;
+			OTHER_LDFLAGS = ("$(inherited)", "-framework", IOKit, "-framework", ApplicationServices,);
+			PRODUCT_BUNDLE_IDENTIFIER = "top.roylyl.GT-Zone";
+			PRODUCT_NAME = "$(TARGET_NAME)";
+			SWIFT_OBJC_BRIDGING_HEADER = Bridge.h;
+		}; };
+	};
+	rootObject = 010000000000000000000001;
+}

@@ -1,5 +1,7 @@
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include <atomic>
 #include <iterator>
 #include <string>
@@ -10,6 +12,7 @@ namespace i18n {
 enum class Language { System, Simplified, Traditional, English };
 
 namespace detail {
+#ifdef _WIN32
 inline Language systemLanguage(LANGID id = GetUserDefaultUILanguage()) {
     if (PRIMARYLANGID(id) != LANG_CHINESE) return Language::English;
     switch (SUBLANGID(id)) {
@@ -22,6 +25,9 @@ inline Language systemLanguage(LANGID id = GetUserDefaultUILanguage()) {
         return Language::Simplified;
     }
 }
+#else
+inline Language systemLanguage() { return Language::Simplified; }
+#endif
 inline std::atomic<Language> active{systemLanguage()};
 
 struct Translation {

@@ -55,12 +55,13 @@ class Hotkeys {
         }
     }
 public:
-    bool bind(HWND h,Journal& log){
-        owner=h;
-        return baseReady=bindRange(1,3,log);
-    }
-    // Leave other apps' screenshot shortcuts alone outside a live session.
-    bool captureKeys(bool enable,Journal& log){
+    // Called by the UI timer. Keep all chords free until rendering is live.
+    bool update(HWND h,bool live,bool enable,Journal& log){
+        if(!live){release();return true;}
+        if(!owner){
+            owner=h;
+            baseReady=bindRange(1,3,log);
+        }
         if(enable==capturing)return baseReady && captureReady;
         capturing=enable;
         if(enable){
@@ -75,9 +76,11 @@ public:
         return baseReady;
     }
     void release(){
+        if(!owner)return;
         if(fallback){UnhookWindowsHookEx(fallback);fallback=nullptr;}
         unbind(1,capturing?5:3);
         capturing=false;
+        captureReady=true;
         owner=nullptr;
     }
 };

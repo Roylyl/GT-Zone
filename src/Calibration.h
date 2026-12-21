@@ -1,12 +1,15 @@
 #pragma once
 #include "Tracking.h"
+#ifdef _WIN32
 #include <windows.h>
 #include <filesystem>
 #include <fstream>
+#endif
 
 // The stored transform applies only to this HID instance. A new calibration
 // remains private to the wizard until the user saves the reviewed result.
 namespace calibration {
+#ifdef _WIN32
 inline bool save(const std::wstring& path,const std::wstring& key,const SensorProfile& p) {
     if(path.empty() || key.empty() || key.size()>1024 || !p.valid())return false;
     auto tmp=path+L".tmp";
@@ -31,6 +34,7 @@ inline SensorProfile load(const std::wstring& path,const std::wstring& key) {
        !f.read(reinterpret_cast<char*>(&p),sizeof p) || f.peek()!=EOF || !p.valid())return {};
     return p;
 }
+#endif
 
 class Wizard {
     using V=DirectX::XMVECTOR;

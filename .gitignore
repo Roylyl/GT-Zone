@@ -1,24 +1,34 @@
-# build.ps1、NSIS和本地发布目录
+# Windows和macOS的本地构建与发布目录
 /bin/
 /obj/
 /dist/
 /build/
+/macOS/build/
 /out/
 /x64/
 /Debug/
 /Release/
 
-# 自定义输出目录、解压后的便携版和安装程序
+# Windows自定义输出、便携版和安装程序
 GT-Zone.exe
 GTZoneDriver.exe
+WinPanelProbe.exe
+Microsoft.WindowsAppRuntime.Bootstrap.dll
 Uninstall GT-Zone.exe
 GT-Zone.lnk
 GT-Zone-*-Setup-*.exe
-GT-Zone-*-win-x64.zip
-GT-Zone-*-source.zip
 GT-Zone-*-win-x64/
 GT-Zone-Installer-Test.exe
 /Uninstall-Test.exe
+
+# macOS应用、安装包和双端发行压缩包
+GT-Zone.app/
+GT-Zone-*.app/
+GT-Zone*.dmg
+GT-Zone*.pkg
+GT-Zone.zip
+GT-Zone.app.zip
+GT-Zone-*.zip
 
 # MSVC和Windows SDK中间文件
 *.obj
@@ -35,11 +45,26 @@ GT-Zone-Installer-Test.exe
 *.VC.db
 *.VC.opendb
 
+# Xcode个人设置、编译产物、归档和测试结果
+xcuserdata/
+*.xcuserstate
+DerivedData/
+*.xcarchive/
+*.xcresult/
+*.dSYM/
+*.dSYM.zip
+*.o
+*.swiftmodule
+*.swiftdoc
+*.swiftsourceinfo
+*.swiftdeps
+
 # 本机设置、诊断导出和传感器采样
 /settings.ini
 GT-Zone.csv
 GT-Zone.previous.csv
 GT-Zone-????????-??????.csv
+GT-Zone-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].csv
 ObservedGT.bin
 *.gtim
 sensors.gtz
@@ -50,6 +75,14 @@ sensors.gtz
 *.pcap
 *.pcapng
 
+# Windows和macOS自动命名的截图与录像
+GT-Zone-????????-??????-???.png
+GT-Zone-????????-??????-???.mp4
+GT-Zone-{????????-????-????-????-????????????}.png
+GT-Zone-{????????-????-????-????-????????????}.mp4
+GT-Zone ????-??-?? ??.??.??.???.png
+GT-Zone ????-??-?? ??.??.??.???.mp4
+
 # 本地环境和签名密钥，保留配置示例
 .env
 .env.*
@@ -58,8 +91,12 @@ sensors.gtz
 !.env.template
 *.pfx
 *.p12
+*.p8
 *.key
 *.pem
+*.provisionprofile
+*.mobileprovision
+*.local.xcconfig
 
 # 本机验收记录和预览图
 /README.preview.html
@@ -90,3 +127,4 @@ CLAUDE.local.md
 Thumbs.db
 Desktop.ini
 .DS_Store
+._*

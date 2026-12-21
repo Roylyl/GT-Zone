@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIconFile</key>
+    <string>GT-Zone.icns</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>GT-Zone采集本次创建的虚拟屏用于眼镜显示、截屏和录屏。</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>GT-Zone按录制设置将系统声音写入视频。</string>
+</dict>
+</plist>
