@@ -19,6 +19,7 @@ struct SensorProfile {
 struct TrackingOptions : SensorProfile {
     int reading{};
     bool disableHold{}, adaptivePrediction{}, refineBias{}, magnetic{}, savedBias{}, savedMount{};
+    bool responsive{}, guardBias{};
 };
 enum class CalStep { Idle, Bias, Wear, Neutral, Nod, Return, Review, Field, RetryField, Failed };
 enum class CalAction { None, Start, Cancel, Wear, Magnet, Fit, Skip };

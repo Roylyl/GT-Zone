@@ -5,10 +5,16 @@
 #include <string>
 #include <vector>
 #include "FrameLatency.h"
+#include "Stereo.h"
+namespace gt_capture { class Control; }
 
 struct Plane {
     float yaw, pitch;      // Degrees, right and up positive, relative to the anchor.
     float width, distance; // Metres, measured at the middle of the plane.
+    float curve{};         // Horizontal arc in degrees; width is its unrolled length.
+    float arcRadians() const noexcept {
+        return curve>0.f ? std::min(curve,180.f)*.01745329252f : 0.f;
+    }
 };
 
 struct RenderStats {
@@ -25,6 +31,8 @@ struct RenderStats {
     bool presented{}, latePose{};
     unsigned skipped{};
     double waitMs{-1}, captureMs{-1}, presentCpuMs{-1};
+    double desktopMs{-1}, cursorMs{-1}; // Fresh WGC frame A / sampled pointer to Present call.
+    unsigned cursorMask{};
     std::chrono::steady_clock::time_point submittedAt{};
 };
 
@@ -36,10 +44,12 @@ public:
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
     bool start(HWND target, const std::vector<HMONITOR>& sources, std::wstring& error,
-               unsigned outputHz=120, const std::vector<unsigned>& sourceHz={}, HWND mirror=nullptr, bool prioritizeGT=true);
+               unsigned outputHz=120, const std::vector<unsigned>& sourceHz={}, HWND mirror=nullptr,
+               bool prioritizeGT=true, stereo::Config display={},bool fastCursor=false);
     // Call immediately before polling the IMU. draw() also supports callers
     // without this step, and reports any errors encountered preparing a frame.
     void waitForFrame() noexcept;
+    void captureTo(gt_capture::Control& control,bool fullSbs,bool audio);
     // Optional late-pose path. Pass the same FOV and planes to draw().
     // It prepares scene geometry and GPU upload space before sampling the IMU.
     void waitForFrame(float horizontalFovDeg, const std::vector<Plane>& planes) noexcept;

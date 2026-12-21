@@ -1,5 +1,6 @@
 #include "Imu.h"
 #include "Calibration.h"
+#include "GuardedBias.h"
 #include <windows.h>
 #include <cfgmgr32.h>
 extern "C" {
@@ -141,6 +142,8 @@ struct Fusion {
     float magAge{}, magWindow{}, correction{}, motionMemory{};
     unsigned changes{};
     bool usingBias{}, refining{};
+    bool guarding{};
+    GuardedBias guardedBias;
     XMFLOAT3 applied{};
     XMVECTOR previousRate=XMVectorZero();
 
@@ -231,7 +234,8 @@ struct Fusion {
                 // require much tighter agreement so slow pans are preserved.
                 const auto difference=XMVectorSubtract(mean,XMVectorScale(quietSum,1.f/std::max(1u,quietWindows)));
                 const float delta=XMVectorGetX(XMVector3Length(difference));
-                const float vertical=std::abs(XMVectorGetX(XMVector3Dot(difference,up)));
+                const auto bodyUp=XMVector3InverseRotate(up,rotation);
+                const float vertical=std::abs(XMVectorGetX(XMVector3Dot(difference,bodyUp)));
                 const bool acceptable=calibrated ? variance<=.06f && offset<=.055f :
                     variance<1.5f && offset<(resting?.72f:.45f) && (resting || still);
                 const bool agree=calibrated?delta<.012f:delta<.24f && vertical<.08f;
@@ -279,6 +283,9 @@ struct Fusion {
         };
         state.hold=false;
         state.leadMs=0;
+        state.predictionLeadMs=0;
+        state.leadVelocity={};
+        state.samplePeriodMs=dt*1000.f;
         const auto prior=previousRate;
         previousRate=rate;
         const float active = XMVectorGetX(XMVector3Length(rate));
@@ -310,11 +317,13 @@ struct Fusion {
         const float ratio = speed / (still ? 3.5f : 4.5f);
         const float r2 = ratio * ratio;
         float tau = strength * (still ? 0.055f : 0.014f) / (1.f + r2 * r2);
-        if(options.reading>0){
+        if(options.reading>0 || options.responsive){
             // Signed mean / RMS distinguishes a sustained fine pan from
             // oscillatory hand or pulse noise at the very same angular speed.
             const float coherence=slow/std::sqrt(shortEnergy+.0001f);
-            const float intent=ramp(coherence,.32f,.79f)*ramp(slow,.012f,.060f);
+            const float intent=options.responsive ?
+                ramp(coherence,.39f,.64f)*ramp(slow,.012f,.070f) :
+                ramp(coherence,.32f,.79f)*ramp(slow,.012f,.060f);
             const float release=std::max({intent,ramp(active,2.6f,6.f),ramp(speed,1.85f,4.3f)});
             motionMemory=std::max(release,motionMemory*std::exp(-dt/.035f));
             const float read=1.f-motionMemory;
@@ -324,13 +333,19 @@ struct Fusion {
             auto delta=XMQuaternionMultiply(rotation,XMQuaternionConjugate(visible));
             const float error=XMConvertToDegrees(2.f*XMVectorGetX(XMVector3Length(delta)));
             const float follow=ramp(error,.025f+.025f*scale,.115f+.09f*scale);
-            tau=(.022f+.065f*scale)*read;
-            if(!options.disableHold && still){
-                float hold=read*read*(1.f-follow);
-                tau+=(.035f+.29f*scale*scale)*hold;
-                state.hold=hold>.5f;
+            if(options.reading>0){
+                tau=(.022f+.065f*scale)*read;
+                if(!options.disableHold && still){
+                    float hold=read*read*(1.f-follow);
+                    tau+=(.035f+.29f*scale*scale)*hold;
+                    state.hold=hold>.5f;
+                }
+                tau*=(1.f-follow);
+            }else{
+                // A quiet page benefits from more damping. As soon as the
+                // motion becomes directional release it, even below 1 deg/s.
+                tau=strength*(still?.105f:.012f)*read*read*(1.f-follow)/(1.f+r2*r2);
             }
-            tau*=(1.f-follow);
         }
         if (tau <= 0.0001f || dt <= 0.f) visible = rotation;
         else visible = XMQuaternionNormalize(XMQuaternionSlerp(visible, rotation, dt / (tau + dt)));
@@ -351,6 +366,10 @@ struct Fusion {
             const float brake=std::clamp((priorSpeed-projected)*.001f*predictionMs /
                 (dt*(active+1.f)),0.f,1.f);
             lead*=ramp(continuity,0.f,.75f)*(1.f-.85f*brake)*ramp(sustained,3.f,9.f);
+            if(lead>0.f && lead<1.35f && continuity>.9f && brake<.15f && projected>active*.96f){
+                state.leadVelocity={-XMVectorGetX(velocity),-XMVectorGetY(velocity),XMVectorGetZ(velocity)};
+                state.predictionLeadMs=1000.f*lead/speed;
+            }
         }
         state.leadMs=1000.f*lead/speed;
         const auto delta = XMQuaternionRotationNormal(direction, XMConvertToRadians(lead));
@@ -374,15 +393,21 @@ struct Fusion {
             applied=options.gyroBias;
             calibrated=usingBias;
             bias=usingBias?XMLoadFloat3(&applied):XMVectorZero();
+            guardedBias.reset(true);
             weight=energy=0; sum=XMVectorZero();
             quietWindows=0; quietSum=XMVectorZero();
         }
-        if(refining!=options.refineBias || (refining && (dt<=0 || dt>.015f))){
+        if(guarding!=options.guardBias || refining!=options.refineBias || (refining && (dt<=0 || dt>.015f))){
+            guarding=options.guardBias;
+            guardedBias.reset(true);
             refining=options.refineBias;
             weight=energy=0; sum=XMVectorZero();
             quietWindows=0; quietSum=XMVectorZero();
         }
-        if(!usingBias || refining)learnBias(dps, length, dt);
+        if(!usingBias || refining){
+            if(guarding)guardedBias.observe(dps,accel,length,dt,up,bias,calibrated);
+            else learnBias(dps,length,dt);
+        }
         XMStoreFloat3(&state.bias,bias);
         state.mounted=options.savedMount;
         state.mount=options.mount;
@@ -601,7 +626,7 @@ void Imu::run(std::stop_token stop) {
                         s.tracking = true;
                         s.lastTick = GetTickCount64();
                         s.receivedAt = now;
-                        s.status = !s.biasCalibrated ? (opts.refineBias?L"跟踪中 · 请静止3秒":L"跟踪中 · 请静止1秒") :
+                        s.status = !s.biasCalibrated ? (opts.refineBias || opts.guardBias?L"跟踪中 · 请静止3秒":L"跟踪中 · 请静止1秒") :
                                    s.still ? L"静止跟踪中" : L"姿态跟踪中";
                         double elapsed = std::chrono::duration<double>(now - window).count();
                         if (elapsed >= 0.75) {

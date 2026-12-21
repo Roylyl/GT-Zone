@@ -24,6 +24,7 @@ VIProductVersion "${VERSION}.0"
   !define CONTEXT current
   !define DESKTOP_DIR "${SMOKE_ROOT}\Desktop"
   !define MENU_DIR "${SMOKE_ROOT}\Start"
+  !define HELPER_PARENT "${SMOKE_ROOT}"
   InstallDir "${SMOKE_ROOT}\app"
 !else
   RequestExecutionLevel admin
@@ -31,9 +32,12 @@ VIProductVersion "${VERSION}.0"
   !define CONTEXT all
   !define DESKTOP_DIR "$DESKTOP"
   !define MENU_DIR "$SMPROGRAMS"
+  !define HELPER_PARENT "$PROGRAMFILES64"
   InstallDir "$PROGRAMFILES64\GT-Zone"
   InstallDirRegKey HKLM "${ARP}" "InstallLocation"
 !endif
+!define HELPER_DIR "${HELPER_PARENT}\GT-Zone Driver Helper"
+!define HELPER_EXE "${HELPER_DIR}\GTZoneDriver.exe"
 
 !define MUI_ICON "${APP_ICON}"
 !define MUI_UNICON "${APP_ICON}"
@@ -116,8 +120,114 @@ Function StartGTZone
   Pop $0
 FunctionEnd
 
+; The service runs outside the user-selectable app directory. A first install
+; must create its own child of Program Files and inherit that directory's ACL.
+; Reject a pre-existing, unregistered folder and never follow a reparse point.
+!macro CheckHelperEntry path expected failure
+  System::Call 'kernel32::GetFileAttributesW(w "${path}") i .r0'
+  IntOp $0 $0 & 0x410 ; FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY
+  ; IntOp emits decimal, while callers use hex masks. Compare numerically.
+  IntCmp $0 ${expected} 0 ${failure} ${failure}
+!macroend
+
+Function InstallHelper
+  ; Only roll back a directory and binary created by this first install.
+  ; An upgrade must preserve the existing ownership record on failure.
+  StrCpy $5 0
+  !insertmacro CheckHelperEntry "${HELPER_PARENT}" 0x10 helperFailed
+  ReadRegStr $1 SHCTX "${ARP}" "DriverHelper"
+  ${If} $1 == ""
+    System::Call 'kernel32::CreateDirectoryW(w "${HELPER_DIR}", p 0) i .r0'
+    StrCmp $0 0 helperFailed
+    StrCpy $5 1
+  ${ElseIf} $1 != "${HELPER_EXE}"
+    Goto helperFailed
+  ${EndIf}
+  !insertmacro CheckHelperEntry "${HELPER_DIR}" 0x10 helperFailed
+  ${If} ${FileExists} "${HELPER_EXE}"
+    !insertmacro CheckHelperEntry "${HELPER_EXE}" 0 helperFailed
+  ${EndIf}
+  ; Extract into a fresh file. On upgrade replace the directory entry
+  ; atomically, without writing through an existing file or hard link.
+  SetOutPath "${HELPER_DIR}"
+  ClearErrors
+  GetTempFileName $4 "${HELPER_DIR}"
+  IfErrors helperFailed
+  File "/oname=$4" "${HELPER_FILE}"
+  IfErrors stageFailed
+  System::Call 'kernel32::MoveFileExW(w r4, w "${HELPER_EXE}", i 9) i .r0'
+  StrCmp $0 0 stageFailed
+  !insertmacro CheckHelperEntry "${HELPER_EXE}" 0 helperFailed
+  ${If} $5 == 1
+    ; Ensure the uninstall record is writable before creating a service.
+    StrCpy $5 2
+    ClearErrors
+    WriteRegStr SHCTX "${ARP}" "DriverHelper" "${HELPER_EXE}"
+    IfErrors helperFailed
+  ${EndIf}
+  !ifndef SMOKE_ROOT
+    ClearErrors
+    ExecWait '"${HELPER_EXE}" --install' $1
+    IfErrors helperFailed
+    StrCmp $1 0 0 helperFailed
+  !endif
+  SetOutPath "$INSTDIR"
+  Return
+  stageFailed:
+    Delete "$4"
+  helperFailed:
+    SetOutPath "$TEMP"
+    ${If} $5 == 2
+      DeleteRegValue SHCTX "${ARP}" "DriverHelper"
+      Delete "${HELPER_EXE}"
+    ${EndIf}
+    ${If} $5 != 0
+      RMDir "${HELPER_DIR}"
+    ${EndIf}
+    SetErrorLevel 5
+    Abort "$(GTHelperError)"
+FunctionEnd
+
+Function un.RemoveHelper
+  ReadRegStr $1 SHCTX "${ARP}" "DriverHelper"
+  StrCmp $1 "" done
+  StrCmp $1 "${HELPER_EXE}" 0 helperFailed
+  !insertmacro CheckHelperEntry "${HELPER_PARENT}" 0x10 helperFailed
+  !insertmacro CheckHelperEntry "${HELPER_DIR}" 0x10 helperFailed
+  !insertmacro CheckHelperEntry "${HELPER_EXE}" 0 helperFailed
+  !ifndef SMOKE_ROOT
+    SetOutPath "${HELPER_DIR}"
+    ClearErrors
+    ExecWait '"${HELPER_EXE}" --uninstall' $1
+    IfErrors helperFailed
+    StrCmp $1 0 0 helperFailed
+  !endif
+  ; Never try to remove our current directory, including in isolated tests.
+  SetOutPath "$TEMP"
+  ClearErrors
+  Delete "${HELPER_EXE}"
+  IfErrors helperFailed
+  RMDir "${HELPER_DIR}"
+  DeleteRegValue SHCTX "${ARP}" "DriverHelper"
+  done:
+    Return
+  helperFailed:
+    SetErrorLevel 6
+    Abort "$(GTUnHelperError)"
+FunctionEnd
+
 Section "GT-Zone" Main
   !insertmacro CheckClosed
+  ; Reject both the helper directory and its descendants before creating
+  ; any app files. Include the separator to allow similarly named siblings.
+  StrCpy $0 "$INSTDIR"
+  System::Call 'kernel32::GetFullPathNameW(w r0, i ${NSIS_MAX_STRLEN}, w .r1, p 0) i .r2'
+  StrCmp $2 0 failed
+  IntCmp $2 ${NSIS_MAX_STRLEN} failed +1 failed
+  StrCpy $0 "${HELPER_DIR}\"
+  StrLen $2 $0
+  StrCpy $1 "$1\" $2
+  StrCmp $1 $0 failed
   SetOutPath "$INSTDIR"
   !ifdef SMOKE_ROOT
     CreateDirectory "${DESKTOP_DIR}"
@@ -141,6 +251,7 @@ Section "GT-Zone" Main
   WriteRegDWORD SHCTX "${ARP}" "NoModify" 1
   WriteRegDWORD SHCTX "${ARP}" "NoRepair" 1
   IfErrors failed
+  Call InstallHelper
   CreateShortcut "${MENU_DIR}\GT-Zone.lnk" "$INSTDIR\GT-Zone.exe" "" "$INSTDIR\GT-Zone.exe" 0
   Goto done
   failed:
@@ -152,6 +263,11 @@ SectionEnd
 Section "Uninstall"
   !insertmacro CheckClosed
   SetOutPath "$TEMP"
+  ; A previous install directory may still have its own old uninstaller.
+  ReadRegStr $0 SHCTX "${ARP}" "InstallLocation"
+  ${If} $0 == $INSTDIR
+    Call un.RemoveHelper
+  ${EndIf}
   ClearErrors
   Delete "$INSTDIR\GT-Zone.exe"
   IfErrors 0 +3

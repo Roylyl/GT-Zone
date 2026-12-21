@@ -1,5 +1,6 @@
 #pragma once
 #include "Topology.h"
+#include "Stereo.h"
 
 // Acquire before adding virtual monitors and release after removing them.
 // A GDI device name can change during hotplug. Re-resolve the GT by its
@@ -7,7 +8,7 @@
 class ScopedGTRefresh {
     topology::Output original{};
     DEVMODEW previous{};
-    bool changed{};
+    unsigned appliedHz{};
 
     static bool current(const topology::Output& gt, DEVMODEW& mode) {
         mode = {};
@@ -59,8 +60,9 @@ public:
     ScopedGTRefresh& operator=(const ScopedGTRefresh&) = delete;
     ~ScopedGTRefresh() { restore(); }
 
-    bool ensure(unsigned hz, std::wstring& error) {
-        if (hz != 120) return true;
+    bool ensure(unsigned hz, std::wstring& error, bool sbs=false) {
+        if (!sbs && hz != 120) return true;
+        hz=stereo::effectiveHz(sbs,hz);
         topology::Snapshot s;
         if (!s.read() || !s.gt() || s.mirrored() || s.gt()->path.empty()) {
             error = L"无法读取GT独立显示模式，请检查连接和扩展设置。";
@@ -68,38 +70,39 @@ public:
         }
         auto& gt = *s.gt();
         if (gt.hz == hz) return true;
-        if (changed || !gt.hz || !current(gt, previous) || previous.dmDisplayFrequency <= 1) {
+        if (appliedHz || !gt.hz || !current(gt, previous) || previous.dmDisplayFrequency <= 1) {
             error = L"无法确认GT原刷新率，未切换显示模式。";
             return false;
         }
         if (!supports(gt, previous, hz)) {
-            error = L"GT当前分辨率不支持120Hz，请检查眼镜显示模式。";
+            error = sbs ? L"SBS-3D模式要求GT和所有虚拟屏均为60Hz。" : L"GT当前分辨率不支持120Hz，请检查眼镜显示模式。";
             return false;
         }
         original = gt;
         LONG rc = setRate(gt, hz);
         if (rc != DISP_CHANGE_SUCCESSFUL) {
-            error = L"GT切换到120Hz失败（" + std::to_wstring(rc) + L"）。";
+            error = (sbs ? L"GT切换到60Hz失败（" : L"GT切换到120Hz失败（") + std::to_wstring(rc) + L"）。";
             return false;
         }
-        changed = true;
+        appliedHz = hz;
         if (readRate(hz)) return true;
-        error = L"Windows未确认GT已切换到120Hz。";
+        error = sbs ? L"Windows未确认GT已切换到60Hz。" : L"Windows未确认GT已切换到120Hz。";
         return false;
     }
 
     // Once the GT disappears or a different mode is selected, relinquish
     // ownership even if the same device later returns to the same port.
     void observe(const topology::Snapshot& s, POINT shift = {}) {
-        if (changed && (!sameGT(s, shift) || s.gt()->hz != 120)) changed = false;
+        if (appliedHz && (!sameGT(s, shift) || s.gt()->hz != appliedHz)) appliedHz = 0;
     }
     bool restore() noexcept {
-        if (!changed) return true;
-        changed = false;
+        if (!appliedHz) return true;
+        const auto expected=appliedHz;
+        appliedHz = 0;
         try {
             topology::Snapshot s;
             if (!s.read()) return false;
-            if (!sameGT(s) || s.gt()->hz != 120) return true;
+            if (!sameGT(s) || s.gt()->hz != expected) return true;
             DEVMODEW mode{};
             if (!current(*s.gt(), mode)) return false;
             if (!sameMode(previous, mode)) return true;

@@ -10,6 +10,7 @@
 
 # 自定义输出目录、解压后的便携版和安装程序
 GT-Zone.exe
+GTZoneDriver.exe
 Uninstall GT-Zone.exe
 GT-Zone.lnk
 GT-Zone-*-Setup-*.exe

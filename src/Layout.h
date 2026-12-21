@@ -80,6 +80,12 @@ inline void sync(const vector<DisplayRequest>& group,Plane* p) {
     bool placed[4]={true};
     auto half=[&](int i,bool vertical) {
         const auto& d=group[i];
+        const float arc=p[i].arcRadians();
+        if(!vertical && arc>0.f){
+            const float r=p[i].width/arc;
+            const float s=sinf(arc*.25f);
+            return 57.29578f*atan2f(r*sinf(arc*.5f),p[i].distance-2*r*s*s);
+        }
         return 57.29578f*atanf(0.5f*p[i].width/p[i].distance*(vertical?float(d.height)/d.width:1.f));
     };
     for(int step=1;step<(int)group.size();++step){

@@ -3,9 +3,20 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <cwchar>
 #include <cwctype>
 
 namespace topology {
+inline bool isCherry(const std::wstring& path) {
+    auto pos=path.find(L'#');
+    return pos!=path.npos && !_wcsnicmp(path.c_str()+pos,L"#CHY0000#",9);
+}
+inline UINT refreshHz(DISPLAYCONFIG_RATIONAL rate,const DISPLAYCONFIG_VIDEO_SIGNAL_INFO* signal) {
+    // A path may leave its refresh unspecified even with an active target timing.
+    if((!rate.Numerator || !rate.Denominator) && signal)rate=signal->vSyncFreq;
+    if(!rate.Denominator)return 0;
+    return UINT((UINT64(rate.Numerator)+rate.Denominator/2)/rate.Denominator);
+}
 inline bool isEmbedded(DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY tech) {
     return tech==DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL ||
            tech==DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED ||
@@ -24,6 +35,7 @@ struct Output {
     bool primary = false;
     UINT hz = 0;
     bool desktop = false;
+    UINT signalWidth{},signalHeight{};
 };
 struct Snapshot {
     std::vector<DISPLAYCONFIG_PATH_INFO> paths;
@@ -48,15 +60,28 @@ struct Snapshot {
             src.header={DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,sizeof(src),p.sourceInfo.adapterId,p.sourceInfo.id};
             DISPLAYCONFIG_TARGET_DEVICE_NAME tgt{};
             tgt.header={DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,sizeof(tgt),p.targetInfo.adapterId,p.targetInfo.id};
-            if (DisplayConfigGetDeviceInfo(&src.header) || DisplayConfigGetDeviceInfo(&tgt.header)) continue;
+            // Don't expose a partial snapshot as a GT-only desktop during hotplug.
+            if (DisplayConfigGetDeviceInfo(&src.header) || DisplayConfigGetDeviceInfo(&tgt.header)) {
+                outputs.clear();
+                return false;
+            }
             Output o{src.viewGdiDeviceName,tgt.monitorFriendlyDeviceName,tgt.monitorDevicePath};
-            o.glasses=isGlasses(o.path,o.friendly);
+            const bool cherry=isCherry(o.path);
+            o.glasses=!cherry && isGlasses(o.path,o.friendly);
             const auto tech=p.targetInfo.outputTechnology;
-            o.desktop=!o.glasses && o.path.find(L"#CHY0000#")==o.path.npos &&
+            o.desktop=!o.glasses && !cherry &&
                 tech!=DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL &&
                 tech!=DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED;
-            auto rate=p.targetInfo.refreshRate;
-            if (rate.Denominator) o.hz=(rate.Numerator+rate.Denominator/2)/rate.Denominator;
+            const auto targetIndex=(p.flags&DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE)
+                ? p.targetInfo.targetModeInfoIdx : p.targetInfo.modeInfoIdx;
+            const DISPLAYCONFIG_VIDEO_SIGNAL_INFO* timing=nullptr;
+            if(targetIndex<modes.size() && modes[targetIndex].infoType==DISPLAYCONFIG_MODE_INFO_TYPE_TARGET){
+                timing=&modes[targetIndex].targetMode.targetVideoSignalInfo;
+                const auto& active=timing->activeSize;
+                o.signalWidth=active.cx;
+                o.signalHeight=active.cy;
+            }
+            o.hz=refreshHz(p.targetInfo.refreshRate,timing);
             EnumDisplayMonitors(nullptr,nullptr,[](HMONITOR hm,HDC,LPRECT,LPARAM data)->BOOL{
                 auto &out=*reinterpret_cast<Output*>(data);
                 MONITORINFOEXW i{}; i.cbSize=sizeof(i);
@@ -65,6 +90,7 @@ struct Snapshot {
                 }
                 return TRUE;
             },reinterpret_cast<LPARAM>(&o));
+            if(!o.monitor){outputs.clear();return false;}
             outputs.push_back(o);
         }
         return true;

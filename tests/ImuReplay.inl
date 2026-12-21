@@ -39,7 +39,7 @@ struct Tracker {
     ImuSample sample;
     unsigned generation{};
     double anchor{};
-    bool update(const trace::Frame& frame,const TrackingOptions* options,Distribution* timing) {
+    bool update(const trace::Frame& frame,const TrackingOptions* options,Distribution* timing,int prediction=6,int strength=65) {
         if(generation!=frame.generation) {
             generation=frame.generation;
             if(options)filter.emplace();
@@ -51,8 +51,8 @@ struct Tracker {
         }
         auto t=Clock::time_point{std::chrono::seconds(1)}+std::chrono::nanoseconds(frame.ns);
         const auto begin=timing?Clock::now():Clock::time_point{};
-        bool ok=options?filter->update(frame.report.data(),t,sample,6,65,*options):
-                        reference->update(frame.report.data(),t,sample,6,65);
+        bool ok=options?filter->update(frame.report.data(),t,sample,prediction,strength,*options):
+                        reference->update(frame.report.data(),t,sample,prediction,strength);
         if(timing)timing->values.push_back(std::chrono::duration<double,std::micro>(Clock::now()-begin).count());
         auto norm=sample.x*sample.x+sample.y*sample.y+sample.z*sample.z+sample.w*sample.w;
         return ok && std::abs(norm-1.f)<0.001f;
@@ -142,6 +142,9 @@ static int fromFile(const wchar_t* path,bool stationary) {
     Pair p;
     auto options=study();
     double sq=0, peak=0;
+    Tracker prior,guarded;
+    TrackingOptions priorOptions{},guardOptions{.responsive=true,.guardBias=true};
+    double lock=-1;
     FieldStats field;
     unsigned segments=0;
     trace::Frame frame;
@@ -155,6 +158,9 @@ static int fromFile(const wchar_t* path,bool stationary) {
         const bool restart=frame.generation!=p.old.generation;
         if(restart)++segments;
         if(!p.step(frame,options,i%stride==0)) {wprintf(L"Decoder rejected report %llu\n",i);return 2;}
+        if(!prior.update(frame,&priorOptions,nullptr,15,100) ||
+           !guarded.update(frame,&guardOptions,nullptr,15,100))return 2;
+        if(guarded.sample.biasCalibrated && lock<0)lock=frame.ns/1.e9;
         field.add(p.now.sample.magRaw,restart);
         if(stationary && frame.ns>=3000000000 && p.old.sample.biasCalibrated && p.now.sample.biasCalibrated){
             movement|=frame.ns-previous>100000000 || p.old.sample.speedDps>5 || p.now.sample.speedDps>5;
@@ -174,6 +180,9 @@ static int fromFile(const wchar_t* path,bool stationary) {
         p.old.sample.biasCalibrated,p.now.sample.biasCalibrated,p.now.sample.bias.x,
         p.now.sample.bias.y,p.now.sample.bias.z);
     field.print(frame.ns/1.e9);
+    auto b=prior.sample.bias,c=guarded.sample.bias;
+    wprintf(L"15ms/100%%, stock -> guard, bias in dps (%.4f %.4f %.4f) -> (%.4f %.4f %.4f), first guard lock %.2fs\n",
+        b.x,b.y,b.z,c.x,c.y,c.z,lock);
     p.timing();
     if(stationary){
         if(segments!=1||movement||baseline.jitter.values.empty()) {
@@ -502,6 +511,7 @@ static bool coldStart() {
     return interrupted.sample.biasCalibrated && std::abs(interrupted.sample.bias.y+.22f)<.01f;
 }
 
+#include "OfficeReplay.inl"
 static int suite() {
     wprintf(L"Synthetic 500 Hz. 1.0 vs 1.1 medium reading, adaptive prediction, bias refinement. Both 6 ms/65%%.\n"
             L"Signed phase = (target-display)/speed, includes drift. Negative is lead. CPU timings include clock reads. Neither is motion-to-photon.\n");
@@ -520,6 +530,13 @@ static int suite() {
     verify(drift(),L"long stationary drift");
     verify(interference(),L"magnetic disturbance");
     verify(reconnect(),L"simulated connection reset and reacquisition");
+    wprintf(L"1.2 office comparison at 15ms/100%%. Synthetic, no optical latency measurement.\n");
+    verify(officeMotion(),L"jitter, slow/fast pans, reversal and stop");
+    verify(lookDown(35,50,0,true),L"slow roll, nod and return");
+    verify(lookDown(60,120,0,true),L"steep nod and return");
+    verify(lookDown(35,50,.12f,false),L"preserve slow yaw while looking down");
+    verify(slowTiltAtStartup(),L"reject constant nod and roll as startup bias");
+    verify(biasInterruptions(),L"interrupted bias windows and saved calibration");
     return failures?1:0;
 }
 } // namespace playback

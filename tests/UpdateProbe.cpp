@@ -18,9 +18,9 @@ int wmain(int argc, wchar_t** argv) {
     expect(!timer.due(18001002,false) && !timer.due(21601002,false) &&
            timer.due(21601003,true), "automatic checks disabled then re-enabled");
     auto newest = response(200, R"([
-      {"tag_name":"V1.1.2","draft":false,"prerelease":false},
-      {"tag_name":"v1.1.10","draft":false,"prerelease":false,"html_url":"https://example.org/"},
-      {"tag_name":"V1.1.9","draft":false,"prerelease":false},
+      {"tag_name":"V1.2.2","draft":false,"prerelease":false},
+      {"tag_name":"v1.2.10","draft":false,"prerelease":false,"html_url":"https://example.org/"},
+      {"tag_name":"V1.2.9","draft":false,"prerelease":false},
       {"tag_name":"V2.0.0","draft":false,"prerelease":true},
       {"tag_name":"V3.0.0","draft":true,"prerelease":false},
       {"tag_name":"V4.0.0-beta","draft":false,"prerelease":false},
@@ -28,12 +28,12 @@ int wmain(int argc, wchar_t** argv) {
       {"tag_name":"V6.0.0/../other","draft":false,"prerelease":false}
     ])");
     expect(newest.available && !newest.busy &&
-        newest.url == L"https://github.com/Roylyl/GT-Zone/releases/tag/v1.1.10", "stable numeric maximum and fixed host");
-    expect(response(200, R"([{"tag_name":"V1.1.1","draft":false,"prerelease":false}])").available, "V1.1.1");
-    auto same = response(200, R"([{"tag_name":"1.1.0","draft":false,"prerelease":false}])");
+        newest.url == L"https://github.com/Roylyl/GT-Zone/releases/tag/v1.2.10", "stable numeric maximum and fixed host");
+    expect(response(200, R"([{"tag_name":"V1.2.1","draft":false,"prerelease":false}])").available, "V1.2.1");
+    auto same = response(200, R"([{"tag_name":"1.2.0","draft":false,"prerelease":false}])");
     expect(!same.available && same.url.empty() && same.text == L"已是最新版本", "equal version");
-    expect(version(L"V1.1.0") > version(L"v1.0.99") && version(L"2.0.0") > version(L"V1.99.99"), "major and minor");
-    for (auto s : {L"V", L"1.1", L"v1..0", L"1.0.0.0", L"01.1.1", L"1.2.3?x", L"1.2.4294967296", L"-1.0.0"})
+    expect(version(L"V1.2.0") > version(L"v1.1.99") && version(L"2.0.0") > version(L"V1.99.99"), "major and minor");
+    for (auto s : {L"V", L"1.1", L"v1..0", L"1.0.0.0", L"01.2.1", L"1.2.3?x", L"1.2.4294967296", L"-1.0.0"})
         expect(!version(s), "reject invalid tags");
     for (auto bad : {response(200, "[]"), response(200, "{}"), response(200, "bad data"), response(404, ""),
                      response(403, ""), response(429, ""), response(302, ""), failed(ERROR_WINHTTP_TIMEOUT)})

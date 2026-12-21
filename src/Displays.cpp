@@ -1,4 +1,5 @@
 #include "Displays.h"
+#include "CherryPipe.h"
 #include "Topology.h"
 #include "WindowTransfer.h"
 #include <dwmapi.h>
@@ -38,74 +39,7 @@ struct Apartment {
     throw text;
 }
 
-// Cherry 0.4 uses a single UTF-8 JSON message terminated by EOT. An open
-// connection can also receive Changed events, which are not State responses.
-class Pipe {
-    winrt::file_handle pipe_; // CreateFileW returns INVALID_HANDLE_VALUE on failure.
-    winrt::handle done_{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-    DWORD io(char* bytes, DWORD length, bool write) {
-        OVERLAPPED ov{};
-        ov.hEvent = done_.get();
-        DWORD n{};
-        BOOL ok = write ? WriteFile(pipe_.get(), bytes, length, &n, &ov)
-                        : ReadFile(pipe_.get(), bytes, length, &n, &ov);
-        if (ok) return n;
-        DWORD code = GetLastError();
-        if (code == ERROR_IO_PENDING) {
-            if (WaitForSingleObject(done_.get(), 3000) != WAIT_OBJECT_0) {
-                CancelIoEx(pipe_.get(), &ov);
-                GetOverlappedResult(pipe_.get(), &ov, &n, TRUE);
-                fail(L"虚拟显示驱动响应超时");
-            }
-            if (GetOverlappedResult(pipe_.get(), &ov, &n, FALSE)) return n;
-            code = GetLastError();
-        }
-        if (!write && code == ERROR_MORE_DATA) return n;
-        fail(L"虚拟显示驱动通信失败", code);
-    }
-public:
-    Pipe() {
-        const wchar_t* path = LR"(\\.\pipe\virtualdisplaydriver)";
-        if (!done_) fail(L"无法创建通信事件", GetLastError());
-        auto open = [path] {
-            return CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                               FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-        };
-        pipe_.attach(open());
-        if (!pipe_ && GetLastError() == ERROR_PIPE_BUSY && WaitNamedPipeW(path, 1000))
-            pipe_.attach(open());
-        if (!pipe_) fail(L"无法连接Cherry虚拟显示驱动，请确认virtual-display-rs 0.4已运行", GetLastError());
-    }
-    void send(std::string bytes) {
-        bytes.push_back(4);
-        if (io(bytes.data(), static_cast<DWORD>(bytes.size()), true) != bytes.size())
-            fail(L"虚拟显示驱动写入不完整");
-    }
-    JsonArray state() {
-        send("\"State\"");
-        std::string data;
-        const auto until = GetTickCount64() + 3000;
-        do {
-            char buf[4096];
-            auto n = io(buf, sizeof buf, false);
-            if (!n) fail(L"虚拟显示驱动已断开");
-            data.append(buf, n);
-            for (;;) {
-                auto end = data.find('\x04');
-                if (end == std::string::npos) break;
-                auto envelope = JsonObject::Parse(winrt::to_hstring(data.substr(0, end)));
-                if (envelope.HasKey(L"State")) return envelope.GetNamedArray(L"State");
-                data.erase(0, end + 1);
-            }
-        } while (data.size() <= 1024 * 1024 && GetTickCount64() < until);
-        fail(L"虚拟显示驱动未返回有效状态");
-    }
-    void update(const wchar_t* command, const JsonArray& data) {
-        JsonObject body;
-        body.SetNamedValue(command, data);
-        send(winrt::to_string(body.Stringify()));
-    }
-};
+using cherry::Pipe;
 
 bool hasId(const vector<int>& ids, int id) {
     return std::find(ids.begin(), ids.end(), id) != ids.end();
@@ -245,14 +179,15 @@ struct Topology {
             auto tech = out.outputTechnology;
             bool embedded = topology::isEmbedded(tech);
             int serial = serialFor(target.monitorDevicePath);
-            bool physical = serial == -1 && tech != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED &&
+            // EDID can briefly be unavailable. A Cherry device must never
+            // become a destination for windows being rescued at shutdown.
+            bool physical = serial == -1 && !topology::isCherry(target.monitorDevicePath) &&
+                            tech != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED &&
                             tech != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
             auto info = *it;
-            auto rate = out.refreshRate;
-            if ((!rate.Numerator || !rate.Denominator) && out.modeInfoIdx < modes.size())
-                rate = modes[out.modeInfoIdx].targetMode.targetVideoSignalInfo.vSyncFreq;
-            if (rate.Denominator)
-                info.hz = unsigned((UINT64(rate.Numerator) + rate.Denominator / 2) / rate.Denominator);
+            auto timing = out.modeInfoIdx < modes.size() && modes[out.modeInfoIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+                ? &modes[out.modeInfoIdx].targetMode.targetVideoSignalInfo : nullptr;
+            info.hz = topology::refreshHz(out.refreshRate, timing);
             bool glasses = physical && !embedded &&
                 topology::isGlasses(target.monitorDevicePath, target.monitorFriendlyDeviceName);
             active.push_back({i, serial, embedded, physical, glasses, info, target.monitorDevicePath});
@@ -273,29 +208,38 @@ struct Topology {
         return result;
     }
 
+    vector<wstring> devicePaths() const {
+        vector<wstring> result;
+        for (const auto& t : active) result.push_back(t.devicePath);
+        return result;
+    }
+
     // Restore transient changes Windows made to unchanged targets, e.g. a
     // higher desktop resolution used by an automatic clone group. Do not
     // reinstate an obsolete topology after a physical hotplug.
-    void restore(vector<DISPLAYCONFIG_PATH_INFO>& original,
-                 vector<DISPLAYCONFIG_MODE_INFO>& config) const {
+    bool restore(vector<DISPLAYCONFIG_PATH_INFO>& original,
+                 vector<DISPLAYCONFIG_MODE_INFO>& config, const vector<wstring>& devices) const {
+        if (devices.size() != original.size()) return false;
         // A stored hotplug profile may turn the previously inactive panel
         // back on as the last virtual monitor disappears.
         bool changed = paths.size() != original.size();
         if (changed) {
-            if (original.size()!=1) return;
+            if (original.size()!=1) return false;
             for (auto& t:active) {
                 if (t.embedded) continue;
-                if (!t.glasses || !sameTarget(paths[t.index].targetInfo,original.front().targetInfo)) return;
+                if (!t.glasses || !sameTarget(paths[t.index].targetInfo,original.front().targetInfo)) return false;
             }
         }
-        for (auto& p : original) {
+        for (size_t i=0; i<original.size(); ++i) {
+            auto& p = original[i];
             auto& out = p.targetInfo;
             auto found = std::find_if(paths.begin(), paths.end(), [&](const auto& path) {
-                auto& t = path.targetInfo;
-                return t.id == out.id && t.adapterId.HighPart == out.adapterId.HighPart &&
-                       t.adapterId.LowPart == out.adapterId.LowPart;
+                return sameTarget(path.targetInfo, out);
             });
-            if (found == paths.end()) return;
+            if (found == paths.end()) return false;
+            // The same connector can now drive a different monitor. Never
+            // send the previous panel's timings to its replacement.
+            if (devices[i].empty() || devices[i] != active[found-paths.begin()].devicePath) return false;
             const auto& a = config[p.sourceInfo.modeInfoIdx].sourceMode;
             const auto& b = modes[found->sourceInfo.modeInfoIdx].sourceMode;
             auto current = found->targetInfo.refreshRate;
@@ -304,12 +248,13 @@ struct Topology {
                 UINT64(out.refreshRate.Numerator) * current.Denominator !=
                 UINT64(current.Numerator) * out.refreshRate.Denominator) changed = true;
         }
-        if (!changed) return;
+        if (!changed) return true;
         for (auto op : { SDC_VALIDATE, SDC_APPLY }) {
             LONG rc = SetDisplayConfig(static_cast<UINT32>(original.size()), original.data(),
                 static_cast<UINT32>(config.size()), config.data(), SDC_USE_SUPPLIED_DISPLAY_CONFIG | op);
             if (rc) fail(L"Windows未能恢复原显示模式", rc);
         }
+        return true;
     }
 
     static bool sameTarget(const DISPLAYCONFIG_PATH_TARGET_INFO& a, const DISPLAYCONFIG_PATH_TARGET_INFO& b) {
@@ -575,13 +520,20 @@ struct MovePlan {
         }
     }
     wstring run(const Topology& topology, const vector<int>& ids) {
+        int preferred = -1;
         for (const auto& t : topology.active) {
             if (hasId(ids, t.serial)) {
                 auto one = topology.find({t.serial});
                 if (!one.empty()) removed.push_back(t.info.monitor);
             } else if (t.physical) {
                 physical.push_back(t.info.monitor);
-                if (!destination || t.embedded) destination = t.info.monitor;
+                // Full SBS splits the desktop between the two eyes. Prefer
+                // any ordinary monitor to the headset, regardless of order.
+                const int priority = t.glasses ? 0 : t.embedded ? 3 : t.info.primary ? 2 : 1;
+                if (priority > preferred) {
+                    preferred = priority;
+                    destination = t.info.monitor;
+                }
             }
         }
         if (removed.empty()) return {};
@@ -656,6 +608,7 @@ vector<DisplayInfo> Displays::screens() const {
 
 bool Displays::create(const vector<DisplayRequest>& requests, wstring& error) {
     close();
+    retirement_={};
     error.clear();
     if (!ids_.empty()) { error = cleanupError_; return false; }
     try {
@@ -675,6 +628,8 @@ bool Displays::create(const vector<DisplayRequest>& requests, wstring& error) {
         // Notify replaces the full list. Retain the driver's own JSON for all other clients.
         Pipe pipe;
         auto state = pipe.state();
+        // Observe the existing connection. No polling or extra pipe traffic during rendering.
+        retirement_.begin(driver_memory::read(pipe.hostId()),state.Size());
         vector<int> taken;
         for (auto const& entry : state) taken.push_back(int(entry.GetObject().GetNamedNumber(L"id")));
         vector<int> chosen;
@@ -689,6 +644,7 @@ bool Displays::create(const vector<DisplayRequest>& requests, wstring& error) {
         auto expected = before.plan({}, requests);
         originalPaths_ = before.paths;
         originalModes_ = before.modes;
+        originalDevices_ = before.devicePaths();
         const bool primaryA = before.active.size() == 1 && before.active.front().glasses;
         const POINT shift = primaryA ? before.makePrimaryA(expected) : POINT{};
         running_.reset();
@@ -784,7 +740,7 @@ bool Displays::arrange(const vector<DisplayRequest>& requests, wstring& error) {
             if (GetTickCount64() >= until) break;
             Sleep(60);
         }
-        if (current.read()) current.restore(initial.paths, initial.modes);
+        if (current.read()) current.restore(initial.paths, initial.modes, initial.devicePaths());
         fail(L"Windows未按指定坐标排列显示器，请检查布局");
     } catch (...) {
         error = exceptionText();
@@ -799,7 +755,9 @@ void Displays::close() noexcept {
     try {
         Apartment init;
         Pipe pipe;
-        auto own = matching(pipe.state(), token_, ids_);
+        auto state = pipe.state();
+        auto own = matching(state, token_, ids_);
+        retirement_.check(pipe.hostId(),own.size(),ids_.size(),state.Size());
         if (!own.empty()) {
             Topology t;
             bool read = false;
@@ -824,7 +782,9 @@ void Displays::close() noexcept {
                 cleanupWarning_ = L"未能读取退出前显示布局，无法确认窗口位置，已跳过模式恢复";
             }
             // Re-read after moving windows. A disconnected/reused ID must never be removed.
-            own = matching(pipe.state(), token_, ids_);
+            state = pipe.state();
+            own = matching(state, token_, ids_);
+            retirement_.check(pipe.hostId(),own.size(),ids_.size(),state.Size());
             if (!own.empty()) {
                 JsonArray remove;
                 for (int id : own) remove.Append(JsonValue::CreateNumberValue(id));
@@ -834,7 +794,11 @@ void Displays::close() noexcept {
                 int stable = 0;
                 do {
                     Sleep(100);
-                    if (!confirmed) confirmed = matching(pipe.state(), token_, ids_).empty();
+                    if (!confirmed) {
+                        auto remaining=pipe.state();
+                        confirmed = matching(remaining, token_, ids_).empty();
+                        if(confirmed)retirement_.removedAll=remaining.Size()==0;
+                    }
                     if (confirmed && t.read() &&
                         std::none_of(t.active.begin(), t.active.end(), [&](const auto& m){return hasId(own, m.serial);})) {
                         if (++stable == 3) break;
@@ -843,7 +807,7 @@ void Displays::close() noexcept {
                 if (!confirmed) fail(L"驱动未确认回收本次虚拟屏");
                 if (stable < 3) fail(L"Windows仍在切换显示布局");
                 if (restore) {
-                    t.restore(originalPaths_, originalModes_);
+                    retirement_.restored=t.restore(originalPaths_, originalModes_, originalDevices_) && running_;
                     if ((shift_.x || shift_.y) && t.read() && t.active.size()==1 &&
                         t.active.front().glasses && t.active.front().info.primary)
                         cleanupWarning_ = windows.afterOriginChange(t.active.front().info.monitor);

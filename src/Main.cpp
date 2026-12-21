@@ -33,13 +33,17 @@
 namespace {
 using namespace theme;
 constexpr int W=968,H=724;
+constexpr const wchar_t* consolePages[]={L"空间桌面",L"显示排列",L"头部追踪",L"实时诊断",L"录制",L"设置",L"关于",L"捐赠"};
 constexpr wchar_t mainClass[]=L"GT-Zone.Console",viewClass[]=L"GT-Zone.View";
 constexpr UINT refresh=11,showConsole=WM_APP+25,exitConsole=WM_APP+26;
 constexpr int axisId=21,exportId=22,centerId=23,startId=24,outId=26,twoId=27,
     logId=28,fovId=29,flipId=31,resId=40,sideId=41,wideId=42,highId=43,yawId=44,pitchId=45,widthId=46,distId=47,refreshId=48;
+constexpr int ipdId=94,modeId=95,curveId=97,widthSliderId=98,distSliderId=99,maxCurve=180;
 constexpr int minPlaneCm=20,maxPlaneCm=5000;
+constexpr double planeStep=.5;
 constexpr unsigned refreshRates[]={60,90,120};
 const vector<wstring> outputLabels={L"GT全屏",L"GT全屏及实屏预览"};
+const vector<wstring> cleanupLabels={L"关闭",L"智能（256MiB）",L"每次停止后"};
 const vector<wstring> closeLabels={L"每次询问",L"最小化",L"完全退出"};
 const vector<wstring> languageLabels={L"跟随系统",L"简体中文",L"繁體中文",L"English"};
 constexpr int themeId=10, languageId=13,updateId=14,releaseId=15,autoUpdateId=16,
@@ -71,12 +75,13 @@ struct Console {
     HINSTANCE module=GetModuleHandleW(nullptr);
     float scale=1;
     Settings cfg;
-    TrackingOptions tracking;
+    TrackingOptions tracking{.responsive=true,.guardBias=true};
     int trackingPage{},diagPage{};
+    static constexpr int fullSbsCaptureId=805,recordAudioId=806;
     wstring profilePath,profileKey;
     unsigned activeGeneration{};
     enum Control { Response=200, Axes, Wizard, Overview, Timing,
-        ReadOff,ReadLow,ReadMedium,ReadHigh,ReadMax, Hold, Predict, Refine, Late, Magnetic,
+        ReadOff,ReadLow,ReadMedium,ReadHigh,ReadMax, Hold, Predict, Refine, Late, Magnetic, Responsive, GuardBias,
         BiasOn, MountOn, CalStart, CalWear, CalCancel, CalSave, CalReset, CalMag, CalFinish, CalSkip };
     void trackAction(int id){
         auto command=[&](CalAction a){session.imu.calibrate(a);};
@@ -91,6 +96,8 @@ struct Console {
         else if(id==Predict)tracking.adaptivePrediction=!tracking.adaptivePrediction;
         else if(id==Refine)tracking.refineBias=!tracking.refineBias;
         else if(id==Late)cfg.latePose=!cfg.latePose;
+        else if(id==Responsive)tracking.responsive=!tracking.responsive;
+        else if(id==GuardBias)tracking.guardBias=!tracking.guardBias;
         else if(id==Magnetic && tracking.field.valid())tracking.magnetic=!tracking.magnetic;
         else if(id==BiasOn)tracking.savedBias=!tracking.savedBias;
         else if(id==MountOn){tracking.savedMount=!tracking.savedMount;recenter();}
@@ -130,6 +137,44 @@ struct Console {
     Session session;
     Journal journal;
     Hotkeys hotkeys;
+    wstring lastCapture;
+    ULONGLONG lastRecording{};
+    HRESULT lastCaptureError{};
+    void logCapture(){
+        auto& capture=session.capture;
+        const auto first=capture.firstFrame();
+        if(first && first!=lastRecording){
+            lastRecording=first;
+            journal.event("capture",fmt(L"开始录屏 · %s · 准备%llums",
+                capture.directGpu()?L"GPU NV12":L"NV12",capture.preparationMs()));
+        }
+        auto file=session.capture.latest();
+        if(file!=lastCapture){
+            lastCapture=std::move(file);
+            journal.event("capture",L"已保存 "+lastCapture.substr(lastCapture.find_last_of(L"\\/")+1));
+            if(lastCapture.ends_with(L".mp4")){
+                journal.event("capture",fmt(L"录制丢帧%u",capture.skipped()));
+                if(FAILED(capture.audioError()))journal.event("capture",fmt(L"系统声音不可用 0x%08X",unsigned(capture.audioError())));
+            }
+        }
+        auto error=session.capture.error();
+        if(FAILED(error) && error!=lastCaptureError)journal.event("capture",fmt(L"录制失败 0x%08X",unsigned(error)));
+        lastCaptureError=error;
+    }
+    static constexpr int shotId=801,recordId=802,picturesId=803;
+    void captureAction(int id){
+        if(id==picturesId){
+            auto path=gt_capture::desktop();
+            if(!path.empty())ShellExecuteW(main,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+            return;
+        }
+        if(!running || !diag.live || stopping)return;
+        auto& capture=session.capture;
+        if(id==shotId && capture.screenshot(cfg.fullSbsCapture))journal.event("capture",L"请求截屏");
+        if(id==recordId && capture.toggle(cfg.fullSbsCapture,cfg.recordAudio))
+            journal.event("capture",capture.recording()?L"准备录屏":L"结束录屏");
+        invalidate();
+    }
     WindowRouter router;
     WindowRouter::Startup startupWindows;
     Tray tray;
@@ -151,7 +196,7 @@ struct Console {
     int hover{},editing{};
     bool running{},stopping{},exiting{},hasGT{},hasDesktop{},warnFollow{},mapped{true},ending{};
     unsigned modeEvents{};
-    ULONGLONG nextSample{};
+    ULONGLONG nextSample{},nextDisplayRetry{};
     wstring gtNote=L"GT未连接",message,ini,lastDevice,lastNote;
     ImuSample sample;
     pose::Angles angles;
@@ -161,9 +206,10 @@ struct Console {
     POINT origin{},mouse{};
     vector<RECT> physical;
     RECT gtRect{};
+    UINT gtSignalWidth{},gtSignalHeight{};
     vector<DisplayRequest> layoutDraft;
     bool waiting{},collapsed{};
-    const static int applyId=84,resetId=85,linkId=86,recoverId=87,autoMoveId=88,closeActionId=89,priorityId=92;
+    const static int applyId=84,resetId=85,linkId=86,recoverId=87,autoMoveId=88,closeActionId=89,priorityId=92,cleanupId=93,cursorId=96;
     void invalidate(){InvalidateRect(main,nullptr,FALSE);}
     void applyAppearance(){
         theme::apply(appearance);
@@ -187,6 +233,20 @@ struct Console {
         if((INT_PTR)ShellExecuteW(main,L"open",url.c_str(),nullptr,nullptr,SW_SHOWNORMAL)<=32)
             message=L"无法打开链接";
     }
+    void openLicense(){
+        wchar_t module[MAX_PATH]{},system[MAX_PATH]{};
+        auto n=GetModuleFileNameW(nullptr,module,MAX_PATH);
+        auto m=GetSystemDirectoryW(system,MAX_PATH);
+        if(n && n<MAX_PATH && m && m<MAX_PATH){
+            wstring file(module,n);
+            file.resize(file.find_last_of(L'\\')+1);
+            file+=L"LICENSE";
+            if(GetFileAttributesW(file.c_str())!=INVALID_FILE_ATTRIBUTES &&
+               (INT_PTR)ShellExecuteW(main,L"open",(wstring(system)+L"\\notepad.exe").c_str(),
+                   (L"\""+file+L"\"").c_str(),nullptr,SW_SHOWNORMAL)>32)return;
+        }
+        openLink(L"https://github.com/Roylyl/GT-Zone/blob/V1.2.0/LICENSE");
+    }
     void refreshTopology(){
         topology::Snapshot s;
         bool read=s.read();
@@ -195,6 +255,8 @@ struct Console {
         if(read && !hasDesktop && !running)cfg.output=OutputMode::GT;
         if(!running){
             gtRect=hasGT?s.gt()->rect:RECT{};
+            gtSignalWidth=hasGT?s.gt()->signalWidth:0;
+            gtSignalHeight=hasGT?s.gt()->signalHeight:0;
             physical.clear();
             for(auto& o:s.outputs)if(o.monitor && std::none_of(physical.begin(),physical.end(),[&](auto& a){return EqualRect(&a,&o.rect);}))physical.push_back(o.rect);
         }
@@ -207,6 +269,45 @@ struct Console {
         if(running)session.update(cfg);
         invalidate();
     }
+    void selectMode(bool sbs){
+        if(running || cfg.sbs==sbs)return;
+        cfg.sbs=sbs;
+        persist(true);
+    }
+    void setIpd(int mm){
+        if(!running && cfg.sbs)cfg.ipdMm=std::clamp(mm,stereo::minIpdMm,stereo::maxIpdMm);
+    }
+    static wstring curveLabel(int degrees){
+        return degrees?fmt(L"%d°",degrees):wstring(L"平面");
+    }
+    void setCurve(int index,int degrees){
+        if(index<0 || index>=cfg.count())return;
+        auto& curve=cfg.plane[index].curve;
+        const float next=float(std::clamp(degrees,0,maxCurve));
+        if(curve==next)return;
+        curve=next;
+        change();
+    }
+    static double snapMeters(double meters){
+        // Keep the original 20 cm endpoint without shifting every half-metre tick.
+        constexpr double minimum=minPlaneCm/100.;
+        if(meters<(minimum+planeStep)/2)return minimum;
+        return std::min(maxPlaneCm/100.,std::round(meters/planeStep)*planeStep);
+    }
+    void setPlaneSize(int index,int fieldId,double meters){
+        if(index<0 || index>=cfg.count())return;
+        const auto& p=cfg.plane[index];
+        if((fieldId==widthId?p.width:p.distance)!=float(meters))setValue(fieldId+index*10,meters);
+    }
+    const wchar_t* modeIssue()const{
+        return hasGT?stereo::modeError(cfg.sbs,gtRect,gtSignalWidth,gtSignalHeight):nullptr;
+    }
+    const wchar_t* modeHint()const{
+        if(running)return nullptr;
+        if(hasGT)return modeIssue();
+        if(cfg.sbs)return L"请将GT切至Full SBS（3840×1080）。每眼1920×1080，3D输出60Hz。";
+        return nullptr;
+    }
     void persist(bool save) {
         if(ini.empty())return;
         auto field=[&](wstring name,int value,int lo,int hi){
@@ -217,6 +318,10 @@ struct Console {
         cfg.number=field(L"screens",cfg.number,1,4);
         // The former preview-only value (1) must never start a session.
         cfg.output=field(L"output",cfg.output==OutputMode::Both?2:0,0,2)==2?OutputMode::Both:OutputMode::GT;
+        cfg.sbs=field(L"sbs",cfg.sbs,0,1)!=0;
+        cfg.fullSbsCapture=field(L"fullSbsCapture",cfg.fullSbsCapture,0,1)!=0;
+        cfg.recordAudio=field(L"recordAudio",cfg.recordAudio,0,1)!=0;
+        cfg.ipdMm=field(L"ipdMm",cfg.ipdMm,stereo::minIpdMm,stereo::maxIpdMm);
         closeAction=CloseAction(field(L"closeAction",int(closeAction),0,2));
         appearance=Appearance(field(L"appearance",int(appearance),0,2));
         language=i18n::Language(field(L"language",int(language),0,3));
@@ -224,6 +329,8 @@ struct Console {
         cfg.linkSpace=field(L"linkSpace",cfg.linkSpace,0,1)!=0;
         autoMove=field(L"moveGTWindows",autoMove,0,1)!=0;
         cfg.prediction=field(L"prediction",cfg.prediction,0,15);
+        tracking.responsive=field(L"responsive",tracking.responsive,0,1)!=0;
+        tracking.guardBias=field(L"guardBias",tracking.guardBias,0,1)!=0;
         tracking.reading=field(L"reading",tracking.reading,0,4);
         tracking.disableHold=field(L"disableHold",tracking.disableHold,0,1)!=0;
         tracking.adaptivePrediction=field(L"adaptivePrediction",tracking.adaptivePrediction,0,1)!=0;
@@ -231,7 +338,9 @@ struct Console {
         tracking.magnetic=field(L"magnetic",tracking.magnetic,0,1)!=0;
         tracking.savedBias=field(L"savedBias",tracking.savedBias,0,1)!=0;
         tracking.savedMount=field(L"savedMount",tracking.savedMount,0,1)!=0;
+        cfg.driverCleanup=field(L"driverCleanup",cfg.driverCleanup,0,2);
         cfg.prioritizeGT=field(L"prioritizeGT",cfg.prioritizeGT,0,1)!=0;
+        cfg.fastCursor=field(L"fastCursor",cfg.fastCursor,0,1)!=0;
         cfg.latePose=field(L"latePose",cfg.latePose,0,1)!=0;
         cfg.stability=field(L"stability",cfg.stability,0,100);
         cfg.fov=field(L"fov",int(roundf(cfg.fov*10)),200,1200)/10.f;
@@ -251,6 +360,7 @@ struct Console {
             p.pitch=field(key+L"Pitch",int(roundf(p.pitch*10)),-850,850)/10.f;
             p.width=field(key+L"Width",int(roundf(p.width*100)),minPlaneCm,maxPlaneCm)/100.f;
             p.distance=field(key+L"Distance",int(roundf(p.distance*100)),minPlaneCm,maxPlaneCm)/100.f;
+            p.curve=float(field(key+L"Curve",int(roundf(p.curve)),0,maxCurve));
         }
     }
     void button(Canvas& c,int id,int x,int y,int w,int h,const wstring& text,Color bgColor=light,
@@ -532,6 +642,10 @@ struct Console {
             message=hasGT?L"等待GT姿态数据":L"请连接GT并启用独立显示。";
             journal.event("error",message);return;
         }
+        if(auto issue=modeIssue()){
+            message=issue;
+            journal.event("error",message);return;
+        }
         if(!layoutDraft.empty()){
             applyLayout();
             if(!layoutDraft.empty()){journal.event("error",message);return;}
@@ -544,13 +658,15 @@ struct Console {
             }
         }
         if(MessageBoxW(main,
-            i18n::tr(L"请确认GT已切换到2D和Follow（随行）模式。").c_str(),
+            i18n::tr(cfg.sbs?L"请确认GT已切换到Full SBS和Follow（随行）模式。":
+                L"请确认GT已切换到2D和Follow（随行）模式。").c_str(),
             i18n::tr(L"启动空间桌面").c_str(),MB_OKCANCEL|MB_ICONINFORMATION)!=IDOK)return;
         persist(true);
         message.clear();warnFollow=false;modeEvents=session.imu.sample().modeEvents;
         startupWindows.capture(physical.size()==1 && EqualRect(&physical.front(),&gtRect),gtRect);
         running=true;stopping=false;
-        journal.event("start",fmt(L"%s · %d块虚拟屏 · %s",outputLabels[int(cfg.output)].c_str(),cfg.count(),gtNote.c_str()));
+        const auto mode=cfg.sbs?fmt(L"SBS-3D · ipdMm=%d",cfg.ipdMm):wstring(L"2D");
+        journal.event("start",fmt(L"%s · %s · %d块虚拟屏 · %s",mode.c_str(),outputLabels[int(cfg.output)].c_str(),cfg.count(),gtNote.c_str()));
         for(auto r:physical)journal.event("layout",fmt(L"%s %ld×%ld (%ld,%ld)",EqualRect(&r,&gtRect)?L"GT":L"原屏",
             r.right-r.left,r.bottom-r.top,r.left,r.top));
         auto plan=layoutModel();
@@ -567,7 +683,16 @@ struct Console {
         if(b.edit){beginEdit(b);return;}
         int id=b.id;
         if(id>=Response && id<=CalSkip)trackAction(id);
-        else if(id>=1 && id<=7){
+        else if(id==shotId || id==recordId || id==picturesId)captureAction(id);
+        else if(id==fullSbsCaptureId && canSwitchCapture()){
+            cfg.fullSbsCapture=!cfg.fullSbsCapture;
+            persist(true);
+        }
+        else if(id==recordAudioId && canSwitchAudio()){
+            cfg.recordAudio=!cfg.recordAudio;
+            persist(true);
+        }
+        else if(id>=1 && id<=int(std::size(consolePages))){
             page=id-1;
             if(page!=2 && sample.calibration.step!=CalStep::Idle)session.imu.calibrate(CalAction::Cancel);
         }
@@ -579,7 +704,7 @@ struct Console {
             if(choice>=0){language=i18n::Language(choice);applyLanguage();persist(true);}
         }
         else if(id==homeId)openLink(homepageUrl);
-        else if(id==licenseId)openLink(L"https://github.com/Roylyl/GT-Zone/blob/HEAD/LICENSE");
+        else if(id==licenseId)openLicense();
         else if(id==updateId)update.start();
         else if(id==releaseId){auto state=update.status();openLink(state.url.empty()?releasesUrl:state.url);}
         else if(id==autoUpdateId){
@@ -591,7 +716,12 @@ struct Console {
         else if(id==dismissId)zoom=-1;
         else if(id==9)collapsed=!collapsed;
         else if(id>=80&&id<84)selected=id-80;
+        else if(id==cleanupId && !running){
+            int choice=menu(b.rect,cleanupLabels,cfg.driverCleanup);
+            if(choice>=0){cfg.driverCleanup=choice;persist(true);}
+        }
         else if(id==priorityId && !running){cfg.prioritizeGT=!cfg.prioritizeGT;persist(true);}
+        else if(id==cursorId && !running){cfg.fastCursor=!cfg.fastCursor;persist(true);}
         else if(id==linkId)cfg.linkSpace=!cfg.linkSpace;
         else if(id==autoMoveId){
             autoMove=!autoMove;configureRouter();
@@ -603,13 +733,14 @@ struct Console {
         }
         else if(id==applyId)applyLayout();
         else if(id==resetId){
-            layoutDraft.assign(cfg.mode,cfg.mode+cfg.count());
+            layoutDraft=cfg.requests();
             layout::automatic(physical,layoutDraft);
         }
         else if(id==closeActionId){
             int choice=menu(b.rect,closeLabels,int(closeAction));
             if(choice>=0){closeAction=CloseAction(choice);persist(true);}
         }
+        else if(id==modeId)selectMode(!cfg.sbs);
         else if(id==outId && !running){
             refreshTopology();
             int choice=menu(b.rect,outputLabels,int(cfg.output),hasDesktop?-1:1);
@@ -636,6 +767,7 @@ struct Console {
         else if(id>=resId && id<80 && !running){
             int i=(id-resId)/10;auto& d=cfg.mode[i];
             if(id-10*i==refreshId){
+                if(cfg.sbs)return;
                 vector<wstring> choices;
                 int current=-1;
                 for(auto rate:refreshRates){
@@ -675,6 +807,13 @@ struct Console {
         auto now=GetTickCount64();
         checkAutomatically(now);
         if(running){diag=session.diagnostics();if(diag.live)session.pollTopology(now);}
+        else if(!hasGT && sample.liveGT() && now>=nextDisplayRetry){
+            // HID often arrives before the independent DisplayPort path.
+            nextDisplayRetry=now+2500;
+            refreshTopology();
+        }
+        mapped=hotkeys.captureKeys(running && diag.live && !stopping && session.capture.available(),journal);
+        if(running)logCapture();
         if(canRecover()){
             if(diag.live && startupWindows.armed && primaryA() &&
                router.recoverStartup(startupWindows,dest.screens)){
@@ -805,19 +944,23 @@ struct Console {
             finishEdit(true);SetFocus(main);
             POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)};
             if(b.id>=100&&b.id<104){startDrag(b.id-100,p);return 0;}
-            if(b.id==90 || b.id==91){slider=b.id;SetCapture(main);setSlider(p);return 0;}
+            if(b.id==90 || b.id==91 || b.id==ipdId || b.id==curveId || b.id==widthSliderId || b.id==distSliderId){
+                slider=b.id;SetCapture(main);setSlider(p);return 0;
+            }
             click(b);invalidate();return 0;
         }
         case WM_LBUTTONUP:
             if(moving>=0)endDrag({GET_X_LPARAM(l),GET_Y_LPARAM(l)});
-            if(slider){slider=0;ReleaseCapture();}
+            if(slider){
+                if(slider==ipdId || slider==curveId || slider==widthSliderId || slider==distSliderId)persist(true);
+                slider=0;ReleaseCapture();
+            }
             return 0;
         case WM_CAPTURECHANGED:moving=-1;slider=0;invalidate();return 0;
         case arranged:
             waiting=false;
             if(w && layoutDraft.size()==cfg.count()){
-                std::copy(layoutDraft.begin(),layoutDraft.end(),cfg.mode);
-                if(cfg.linkSpace)layout::sync(layoutDraft,cfg.plane);
+                saveLayoutPositions();
                 layoutDraft.clear();message.clear();change();persist(true);
                 journal.event("layout",L"已应用新排列");
             }else{message=*(wstring*)l;journal.event("error",message);layoutDraft.clear();invalidate();}
@@ -843,6 +986,8 @@ struct Console {
                 }
             }
             if(w==3)stop();
+            if(w==4)captureAction(shotId);
+            if(w==5)captureAction(recordId);
             return 0;
         case WM_KEYDOWN:
             if(w==VK_ESCAPE && zoom>=0){zoom=-1;invalidate();}
@@ -851,8 +996,11 @@ struct Console {
         case openView:return (LRESULT)openOutput(*(ViewRequest*)l);
         case closeView:closeOutput();return 0;
         case finished:
+            mapped=hotkeys.captureKeys(false,journal);
+            logCapture();
             startupWindows={};
             session.join();running=stopping=waiting=false;layoutDraft.clear();diag=session.diagnostics();refreshTopology();
+            if(!diag.driverReport.empty())journal.event("driver",diag.driverReport);
             journal.event(w?"error":"finish",diag.note);
             lastNote.clear();nextSample=0;
             if(w)message=diag.note;
@@ -866,7 +1014,7 @@ struct Console {
             return 0;
         case WM_QUERYENDSESSION:{
             ending=true;
-            if(running)stop();
+            if(running){session.shutdown();stop();}
             const auto until=GetTickCount64()+3500;
             while(running && GetTickCount64()<until){
                 MSG m{};

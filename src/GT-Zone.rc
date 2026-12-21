@@ -6,8 +6,8 @@
 202 RCDATA "src\\donation\\alipay.jpg"
 203 RCDATA "src\\donation\\alipayhk.jpg"
 1 VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,2,0,0
+PRODUCTVERSION 1,2,0,0
 FILEOS 0x40004L
 FILETYPE 0x1L
 BEGIN
@@ -16,9 +16,9 @@ BEGIN
   BLOCK "080404b0"
   BEGIN
    VALUE "FileDescription", "GT-Zone空间桌面"
-   VALUE "FileVersion", "1.1.0"
+   VALUE "FileVersion", "1.2.0"
    VALUE "ProductName", "GT-Zone"
-   VALUE "ProductVersion", "1.1.0"
+   VALUE "ProductVersion", "1.2.0"
    VALUE "OriginalFilename", "GT-Zone.exe"
   END
  END

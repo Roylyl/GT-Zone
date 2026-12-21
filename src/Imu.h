@@ -20,6 +20,8 @@ struct PoseSample {
     bool biasCalibrated{};
     bool still{};
     float speedDps{};
+    DirectX::XMFLOAT3 leadVelocity{}; // Trusted local angular velocity in DirectX coordinates (deg/s).
+    float samplePeriodMs{}, predictionLeadMs{};
     std::chrono::steady_clock::time_point receivedAt{};
     bool mounted{};
     DirectX::XMFLOAT4 mount{0,0,0,1};

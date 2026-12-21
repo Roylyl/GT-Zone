@@ -89,7 +89,7 @@ public:
         p.AddArc(x+w-a,y+h-a,a,a,0,90);p.AddArc(x,y+h-a,a,a,90,90);p.CloseFigure();
         g.FillPath(&brush,&p);
     }
-    enum Symbol { Desktop, Arrangement, Tracking, Activity, Gear, Info, Heart, Sidebar, Chevron, Picker, Arrow, Focus, Export, Folder, Play, Stop, Check, External, Cross };
+    enum Symbol { Desktop, Arrangement, Tracking, Activity, Record, Gear, Info, Heart, Sidebar, Chevron, Picker, Arrow, Focus, Export, Folder, Play, Stop, Check, External, Cross };
     // Every control uses paths in a 24-unit view box, scaled directly to the
     // current monitor. No symbol fonts, bitmap arrows, or DPI-specific assets.
     void symbol(Symbol id,int x,int y,int size,Color color=ink) {
@@ -119,6 +119,9 @@ public:
             g.DrawEllipse(&pen,4,4,16,16);g.DrawEllipse(&pen,10,10,4,4);
             l(12,1,12,6);l(12,18,12,23);l(1,12,6,12);l(18,12,23,12);break;
         case Activity:rr(2,2,20,20,4);line({{5,12},{8,12},{10,7},{14,17},{16,12},{19,12}});break;
+        case Record:
+            rr(2,5,14,14,3);line({{16,10},{22,6},{22,18},{16,14}});
+            g.FillEllipse(&brush,6.5f,9.5f,5.f,5.f);break;
         case Gear:{
             PointF points[32];
             for(int i=0;i<32;++i){

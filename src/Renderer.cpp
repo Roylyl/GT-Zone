@@ -1,4 +1,6 @@
 #include "Renderer.h"
+#include "CursorImage.h"
+#include "CapturePipeline.h"
 
 #include <avrt.h>
 #include <d3d11_4.h>
@@ -10,6 +12,7 @@
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -47,17 +50,41 @@ void checkSize(int width, int height) {
 // Varyings use perspective-correct interpolation. Clip space determines visibility;
 // no CPU crop, atlas or output-sized version of the source desktop is needed.
 constexpr char shader[] = R"(
-cbuffer View : register(b0) { row_major float4x4 clipFromLocal; };
+cbuffer View : register(b0) { row_major float4x4 clipFromLocal; float4 cylinder; };
 struct Vertex { float4 position : SV_Position; float2 uv : TEXCOORD0; };
 Vertex vs(uint id : SV_VertexID) {
     Vertex v;
-    v.uv = float2(id & 1, id >> 1);
-    v.position = mul(float4(v.uv.x - 0.5, 0.5 - v.uv.y, 0, 1), clipFromLocal);
+    float4 local;
+    if(cylinder.x>0) {
+        // One strip, bottom then top. Equal U increments are equal lengths
+        // on the arc, including the left/right edges of a 180-degree screen.
+        v.uv=float2((id >> 1)*cylinder.y,1-(id & 1));
+        float a=(v.uv.x-.5)*cylinder.x;
+        float s=sin(.5*a);
+        local=float4(sin(a)/cylinder.x,.5-v.uv.y,-2*s*s/cylinder.x,1);
+    }else{
+        v.uv = float2(id & 1, id >> 1);
+        local=float4(v.uv.x - 0.5, 0.5 - v.uv.y, 0, 1);
+    }
+    v.position = mul(local, clipFromLocal);
     return v;
 }
 Texture2D desktop : register(t0);
 SamplerState linearClamp : register(s0);
 float4 ps(Vertex v) : SV_Target { return float4(desktop.Sample(linearClamp, v.uv).rgb, 1); }
+cbuffer Pointer : register(b1) { float4 pointerBox; };
+Texture2D onBlack : register(t1);
+Texture2D onWhite : register(t2);
+float4 cursorPS(Vertex v) : SV_Target {
+    float3 c = desktop.Sample(linearClamp,v.uv).rgb;
+    float2 p = (v.uv-pointerBox.xy)*pointerBox.zw;
+    [branch] if(all(p>=0) && all(p<1)) {
+        float3 a=onBlack.SampleLevel(linearClamp,p,0).rgb;
+        float3 b=onWhite.SampleLevel(linearClamp,p,0).rgb;
+        c=lerp(a,b,c);
+    }
+    return float4(c,1);
+}
 )";
 
 com_ptr<ID3DBlob> compile(const char* entry, const char* target) {
@@ -132,6 +159,13 @@ public:
     }
 };
 
+constexpr unsigned arcSegments=256;
+struct ViewConstants {
+    XMFLOAT4X4 matrix{};
+    XMFLOAT4 cylinder{};
+};
+static_assert(sizeof(ViewConstants)==80);
+
 struct Source {
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
@@ -140,20 +174,36 @@ struct Source {
     com_ptr<ID3D11Texture2D> image;
     com_ptr<ID3D11ShaderResourceView> view;
     SizeInt32 size{}, textureSize{};
+    RECT desktop{};
+    bool manualCursor{};
+    Clock::time_point acquired{};
+    double submissionAge(Clock::time_point submitted) noexcept {
+        auto start=std::exchange(acquired,Clock::time_point{});
+        return start==Clock::time_point{} || start>submitted ? -1 : hostMs(submitted-start);
+    }
     Clock::time_point awaitingFrame{};
-    XMFLOAT4X4 transform{};
+    struct Eye {
+        ViewConstants transform{};
+        com_ptr<ID3D11Buffer> lateConstants;
+        void* upload{};
+    } eyes[2];
     XMFLOAT4X4 world{};
-    com_ptr<ID3D11Buffer> lateConstants;
-    void* upload{};
     unsigned frames{};
     unsigned hz{}, phase{};
 
-    ~Source() {
+    void close() noexcept {
         try { if (session) session.Close(); } catch (...) {}
+        session=nullptr;
         try { if (pool) pool.Close(); } catch (...) {}
+        pool=nullptr;
+        item=nullptr;
+        view=nullptr;
+        image=nullptr;
+        for(auto& eye:eyes)eye.lateConstants=nullptr;
     }
+    ~Source() { close(); }
 
-    void open(HMONITOR monitor, const IDirect3DDevice& bridge) {
+    void open(HMONITOR monitor, const IDirect3DDevice& bridge,bool fastCursor) {
         auto factory = winrt::get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
         check_hresult(factory->CreateForMonitor(monitor, winrt::guid_of<GraphicsCaptureItem>(),
                                                 winrt::put_abi(item)));
@@ -162,7 +212,15 @@ struct Source {
         checkSize(size.Width, size.Height);
         pool = Direct3D11CaptureFramePool::CreateFreeThreaded(bridge, captureFormat, poolSize, size);
         session = pool.CreateCaptureSession(item);
-        session.IsCursorCaptureEnabled(true);
+        MONITORINFO info{sizeof info};
+        if(fastCursor && GetMonitorInfoW(monitor,&info)){
+            desktop=info.rcMonitor;
+            try {
+                session.IsCursorCaptureEnabled(false);
+                manualCursor=!session.IsCursorCaptureEnabled();
+            } catch(const winrt::hresult_error&) {}
+        }
+        if(!manualCursor)session.IsCursorCaptureEnabled(true);
         // Older Windows 11 builds have no interval control. Request no additional
         // throttling where available, otherwise retain the system default.
         if (auto timing = session.try_as<IGraphicsCaptureSession5>()) {
@@ -190,6 +248,9 @@ struct Source {
             frame.Close();
             frame = std::move(newer);
         }
+        // WGC SystemRelativeTime can be ahead of QPC when the compositor
+        // targets the upcoming refresh. Time only our side of the hand-off.
+        const auto taken=Clock::now();
         const auto content = frame.ContentSize();
         if (content.Width < 1 || content.Height < 1) {
             frame.Close();
@@ -200,6 +261,7 @@ struct Source {
             checkSize(content.Width, content.Height);
             view = nullptr;
             image = nullptr;
+            acquired={};
             textureSize = {};
             size = content;
             pool.Recreate(bridge, captureFormat, poolSize, size);
@@ -233,15 +295,19 @@ struct Source {
         // or sampling the surface after it was returned to the compositor.
         D3D11_BOX sourceBox{0, 0, 0, UINT(size.Width), UINT(size.Height), 1};
         context->CopySubresourceRegion(image.get(), 0, 0, 0, 0, texture.get(), 0, &sourceBox);
+        acquired=taken;
         ++frames; // Count the texture used by this draw, not discarded WGC buffers.
         frame.Close();
     }
 };
+#include "CursorLayer.inl"
 } // namespace
 
 struct Renderer::State {
     HWND target{};
     int width{}, height{};
+    stereo::Config display{};
+    int viewWidth() const noexcept { return display.viewWidth(width); }
     com_ptr<ID3D11Device> device;
     com_ptr<ID3D11DeviceContext> context;
     com_ptr<IDXGISwapChain1> chain;
@@ -252,6 +318,7 @@ struct Renderer::State {
         UINT flags{};
         winrt::handle ready;
         com_ptr<ID3D11RenderTargetView> color;
+        com_ptr<ID3D11DepthStencilView> depth;
         unsigned rendered{};
         bool permit{};
     } mirror;
@@ -273,6 +340,8 @@ struct Renderer::State {
     com_ptr<ID3D11SamplerState> sampler;
     IDirect3DDevice bridge{nullptr};
     Source source[RenderStats::maxScreens];
+    CursorLayer cursor;
+    gt_capture::Pipeline capture;
     size_t count{};
     Clock::time_point sampleTime{};
     RenderStats stats{};
@@ -293,7 +362,7 @@ struct Renderer::State {
         }
         com_ptr<ID3D11Resource> back;
         color->GetResource(back.put());
-        UINT x=width/2, y=height/2;
+        UINT x=viewWidth()/2, y=height/2;
         D3D11_BOX box{x,y,0,x+1,y+1,1};
         context->CopySubresourceRegion(current.get(),0,0,0,0,back.get(),0,&box);
         ++samples;
@@ -306,7 +375,21 @@ struct Renderer::State {
     XMFLOAT4X4 preparedProjection{};
     std::exception_ptr preparationError;
 
-    ~State() { finishUploads(false); }
+    ~State() {
+        finishUploads(false);
+        capture.stop();
+        // Stop WGC and unbind resources before the session removes monitors.
+        // Flush deferred D3D11 releases only at teardown, never per frame.
+        if(context)context->ClearState();
+        for(auto& src:source)src.close();
+        mirror.color=nullptr;
+        mirror.depth=nullptr;
+        color=nullptr;
+        depth=nullptr;
+        mirror.chain=nullptr;
+        chain=nullptr;
+        if(context)context->Flush();
+    }
 
     void createGraphics(HWND window, HWND companion) {
         target = window;
@@ -347,7 +430,7 @@ struct Renderer::State {
         check_hresult(factory->MakeWindowAssociation(target, DXGI_MWA_NO_ALT_ENTER));
         if (companion) {
             mirror.window = companion;
-            // Keep the back buffer at GT resolution. The compositor stretches
+            // Keep the back buffer at single-eye resolution. The compositor stretches
             // it during interactive resizing without stalling GT on ResizeBuffers.
             desc.Scaling = DXGI_SCALING_STRETCH;
             desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -372,7 +455,7 @@ struct Renderer::State {
         check_hresult(device->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr, vs.put()));
         check_hresult(device->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, ps.put()));
         D3D11_BUFFER_DESC cb{};
-        cb.ByteWidth = sizeof(XMFLOAT4X4);
+        cb.ByteWidth = sizeof(ViewConstants);
         cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         check_hresult(device->CreateBuffer(&cb, nullptr, constants.put()));
         D3D11_SAMPLER_DESC sm{};
@@ -393,6 +476,8 @@ struct Renderer::State {
         RECT rc{};
         if (!GetClientRect(target, &rc)) winrt::throw_last_error();
         if (rc.right <= 0 || rc.bottom <= 0 || IsIconic(target)) return false;
+        if(display.sbs && !stereo::fullSize(rc.right,rc.bottom))
+            throw winrt::hresult_invalid_argument(L"GT全屏窗口必须为3840×1080。");
         if (rc.right == width && rc.bottom == height) return true;
         haveDisplayStats=false;
         lastSubmit=nextPresent={};
@@ -409,74 +494,93 @@ struct Renderer::State {
         createTargets(back.get());
         if (mirror.chain) {
             mirror.color = nullptr;
-            check_hresult(mirror.chain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, mirror.flags));
+            mirror.depth = nullptr;
+            check_hresult(mirror.chain->ResizeBuffers(0, viewWidth(), height, DXGI_FORMAT_UNKNOWN, mirror.flags));
             com_ptr<ID3D11Texture2D> mirrorBack;
             check_hresult(mirror.chain->GetBuffer(0, IID_PPV_ARGS(mirrorBack.put())));
             check_hresult(device->CreateRenderTargetView(mirrorBack.get(), nullptr, mirror.color.put()));
+            if(display.sbs)mirror.depth=createDepth(mirrorBack.get());
         }
         return true;
     }
 
-    void createTargets(ID3D11Texture2D* back) {
+    com_ptr<ID3D11DepthStencilView> createDepth(ID3D11Texture2D* back) {
         com_ptr<ID3D11Texture2D> depthTexture;
+        com_ptr<ID3D11DepthStencilView> result;
+        D3D11_TEXTURE2D_DESC desc{};
+        back->GetDesc(&desc);
+        desc.Format = DXGI_FORMAT_D32_FLOAT;
+        desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        desc.MiscFlags = 0;
+        check_hresult(device->CreateTexture2D(&desc, nullptr, depthTexture.put()));
+        check_hresult(device->CreateDepthStencilView(depthTexture.get(), nullptr, result.put()));
+        return result;
+    }
+
+    void createTargets(ID3D11Texture2D* back) {
         check_hresult(device->CreateRenderTargetView(back, nullptr, color.put()));
         D3D11_TEXTURE2D_DESC desc{};
         back->GetDesc(&desc);
         stats.outputWidth=int(desc.Width);
         stats.outputHeight=int(desc.Height);
-        desc.Format = DXGI_FORMAT_D32_FLOAT;
-        desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-        desc.MiscFlags = 0;
-        check_hresult(device->CreateTexture2D(&desc, nullptr, depthTexture.put()));
-        check_hresult(device->CreateDepthStencilView(depthTexture.get(), nullptr, depth.put()));
+        depth=createDepth(back);
     }
 
-    void beginPass(ID3D11RenderTargetView* targetView, const D3D11_VIEWPORT& viewport) {
-        context->RSSetViewports(1, &viewport);
-        context->OMSetRenderTargets(1, &targetView, depth.get());
+    void beginPass(ID3D11RenderTargetView* targetView, ID3D11DepthStencilView* z) {
+        context->OMSetRenderTargets(1, &targetView, z);
         constexpr float black[4]{0, 0, 0, 1};
         context->ClearRenderTargetView(targetView, black);
-        context->ClearDepthStencilView(depth.get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        context->ClearDepthStencilView(z, D3D11_CLEAR_DEPTH, 1.f, 0);
     }
 
-    void paintTo(ID3D11RenderTargetView* targetView, const D3D11_VIEWPORT& viewport, bool primaryOnly,
-                 bool alreadyCleared=false) {
-        if (!alreadyCleared) beginPass(targetView,viewport);
+    void paintEye(int eye,const D3D11_VIEWPORT& viewport,bool primaryOnly) {
+        context->RSSetViewports(1, &viewport);
         const size_t visibleCount = primaryOnly ? 1 : count;
         for (size_t i = 0; i < visibleCount; ++i) {
             auto* view = source[i].view.get();
             if (!view) continue;
+            auto& data=source[i].eyes[eye];
             if (stats.latePose) {
                 // The mirror uses exactly the same matrices, without uploading
                 // again or contending with a previous draw on a shared buffer.
-                auto* cb=source[i].lateConstants.get();
+                auto* cb=data.lateConstants.get();
                 context->VSSetConstantBuffers(0,1,&cb);
-            } else context->UpdateSubresource(constants.get(), 0, nullptr, &source[i].transform, 0, 0);
+            } else context->UpdateSubresource(constants.get(), 0, nullptr, &data.transform, 0, 0);
             context->PSSetShaderResources(0, 1, &view);
-            context->Draw(4, 0);
+            if(cursor.target==i)cursor.bind(context.get());
+            context->Draw(data.transform.cylinder.x>0 ? 2*(arcSegments+1) : 4,0);
+            if(cursor.target==i)context->PSSetShader(ps.get(),nullptr,0);
         }
+    }
+    void endPass() {
         if(stats.latePose) {
             auto* legacy=constants.get();
             context->VSSetConstantBuffers(0,1,&legacy);
         }
-        ID3D11ShaderResourceView* empty = nullptr;
-        context->PSSetShaderResources(0, 1, &empty);
+        ID3D11ShaderResourceView* empty[3]{};
+        context->PSSetShaderResources(0, 3, empty);
         context->OMSetRenderTargets(0, nullptr, nullptr);
     }
 
     void paint(bool primaryOnly = false, bool alreadyCleared=false) {
-        paintTo(color.get(), {0, 0, float(width), float(height), 0, 1}, primaryOnly,alreadyCleared);
+        // Clear once for the full frame. Each eye owns a disjoint viewport
+        // in both color and depth, sharing the same native WGC textures.
+        if(!alreadyCleared)beginPass(color.get(),depth.get());
+        const auto w=float(viewWidth());
+        for(int eye=0;eye<display.eyeCount();++eye)
+            paintEye(eye,{eye*w,0,w,float(height),0,1},primaryOnly);
+        endPass();
     }
 
     XMMATRIX projection(float fov) const {
-        const float aspect=float(width)/float(height);
+        const float aspect=float(viewWidth())/float(height);
         const float vfov=2.f*atanf(tanf(XMConvertToRadians(fov)*0.5f)/aspect);
         return XMMatrixPerspectiveFovLH(vfov,aspect,0.005f,1000.f);
     }
     static XMMATRIX placement(const Source& src,const Plane& p) {
         if (!(p.width>0 && p.distance>0))
             throw winrt::hresult_invalid_argument(L"屏幕宽度和距离必须大于零");
-        const auto scale=XMMatrixScaling(p.width,p.width*float(src.size.Height)/float(src.size.Width),1);
+        const auto scale=XMMatrixScaling(p.width,p.width*float(src.size.Height)/float(src.size.Width),p.width);
         const auto offset=XMMatrixTranslation(0,0,p.distance) *
             XMMatrixRotationRollPitchYaw(-XMConvertToRadians(p.pitch),XMConvertToRadians(p.yaw),0);
         return scale*offset;
@@ -486,26 +590,30 @@ struct Renderer::State {
     // and exceptions also unmap, even if draw() isn't called after preparation.
     void finishUploads(bool write) noexcept {
         for(size_t i=0;i<count;++i) {
-            auto& src=source[i];
-            if(!src.upload) continue;
-            if(write)std::memcpy(src.upload,&src.transform,sizeof(src.transform));
-            context->Unmap(src.lateConstants.get(),0);
-            src.upload=nullptr;
+            for(auto& eye:source[i].eyes){
+                if(!eye.upload) continue;
+                if(write)std::memcpy(eye.upload,&eye.transform,sizeof(eye.transform));
+                context->Unmap(eye.lateConstants.get(),0);
+                eye.upload=nullptr;
+            }
         }
     }
     bool prepareUploads() {
         D3D11_BUFFER_DESC cb{};
-        cb.ByteWidth=sizeof(XMFLOAT4X4);
+        cb.ByteWidth=sizeof(ViewConstants);
         cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         cb.Usage=D3D11_USAGE_DYNAMIC;
         cb.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
         for(size_t i=0;i<count;++i) {
             auto& src=source[i];
             if(!src.view) continue;
-            if(!src.lateConstants && FAILED(device->CreateBuffer(&cb,nullptr,src.lateConstants.put())))return false;
-            D3D11_MAPPED_SUBRESOURCE map{};
-            if(FAILED(context->Map(src.lateConstants.get(),0,D3D11_MAP_WRITE_DISCARD,0,&map))) return false;
-            src.upload=map.pData;
+            for(int k=0;k<display.eyeCount();++k){
+                auto& eye=src.eyes[k];
+                if(!eye.lateConstants && FAILED(device->CreateBuffer(&cb,nullptr,eye.lateConstants.put())))return false;
+                D3D11_MAPPED_SUBRESOURCE map{};
+                if(FAILED(context->Map(eye.lateConstants.get(),0,D3D11_MAP_WRITE_DISCARD,0,&map))) return false;
+                eye.upload=map.pData;
+            }
         }
         return true;
     }
@@ -520,7 +628,7 @@ struct Renderer::State {
             lateSupported=false;
             return;
         }
-        beginPass(color.get(),{0,0,float(width),float(height),0,1});
+        beginPass(color.get(),depth.get());
         stats.latePose=true;
     }
 
@@ -562,17 +670,42 @@ struct Renderer::State {
             if (result == WAIT_TIMEOUT) return;
             if (result != WAIT_OBJECT_0) mirror.ready.close();
         }
-        // Compensate for the final stretch in the viewport. The projection,
-        // native source textures and depth buffer are shared with the GT pass.
-        const float ratio = float(rc.right) * height / (float(rc.bottom) * width);
-        const float w = ratio > 1.f ? width / ratio : float(width);
-        const float h = ratio < 1.f ? height * ratio : float(height);
-        paintTo(mirror.color.get(), {(width - w) * .5f, (height - h) * .5f, w, h, 0, 1}, false);
+        paintPreview(rc.right,rc.bottom);
         auto hr = mirror.chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
         mirror.permit = hr == DXGI_ERROR_WAS_STILL_DRAWING || hr == DXGI_STATUS_OCCLUDED;
         if (mirror.permit) return;
         check_hresult(hr);
         if (hr == S_OK) ++mirror.rendered;
+    }
+
+    void paintPreview(int clientWidth,int clientHeight) {
+        // Show a single undistorted left-eye image on an ordinary display.
+        // Reuse this frame's uploaded view, even with late pose enabled.
+        const float pixels=float(viewWidth());
+        const float ratio = float(clientWidth) * height / (float(clientHeight) * pixels);
+        const float w = ratio > 1.f ? pixels / ratio : pixels;
+        const float h = ratio < 1.f ? height * ratio : float(height);
+        beginPass(mirror.color.get(),display.sbs ? mirror.depth.get() : depth.get());
+        paintEye(0,{(pixels-w)*.5f,(height-h)*.5f,w,h,0,1},false);
+        endPass();
+    }
+
+    void pauseOutput() {
+        // No Present (and no recording draw) while the target is minimized.
+        // Preserve native textures, but never count the pause as a long frame
+        // or keep reporting the previous FPS while no frames are submitted.
+        capture.pause();
+        lastSubmit=nextPresent={};
+        haveDisplayStats=false;
+        stats.dxgiFps=-1;
+        stats.fps=stats.mirrorFps=0;
+        rendered=mirror.rendered=0;
+        for(size_t i=0;i<count;++i){
+            stats.captureFps[i]=0;
+            source[i].frames=0;
+            source[i].acquired={};
+        }
+        sampleTime=Clock::now();
     }
 
     // Do potentially blocking work before sampling the head pose. Keep the
@@ -581,8 +714,10 @@ struct Renderer::State {
         stats.presented=stats.latePose=false;
         stats.submittedAt={};
         stats.intervalMs=stats.presentCpuMs=stats.waitMs=stats.captureMs=-1;
+        stats.desktopMs=stats.cursorMs=-1;
         drawable = resize();
         if (!drawable) {
+            pauseOutput();
             Sleep(30);
             return;
         }
@@ -609,7 +744,7 @@ struct Renderer::State {
         // The flip queue can already have spent an entire refresh waiting.
         // Re-align after a late permit and avoid following it with a second
         // timer wait. Preserve the cap on a faster mixed-refresh desktop.
-        if(prioritize && stats.waitable &&
+        if(!display.sbs && prioritize && stats.waitable &&
            (now>nextPresent+period/2 || (now-waitStart>=period*9/10 && nextPresent>now)))
             nextPresent=now;
         auto remaining=nextPresent-now;
@@ -638,6 +773,7 @@ struct Renderer::State {
             }
         }
         stats.captureMs=hostMs(Clock::now()-captureStart);
+        if(stats.cursorMask)cursor.poll(device.get(),context.get(),source,count,stats);
     }
 
     void drawScene(FXMVECTOR orientation, float fov, const std::vector<Plane>& planes) {
@@ -649,7 +785,19 @@ struct Renderer::State {
             auto& src = source[i];
             if (!src.view) continue;
             auto world=stats.latePose?XMLoadFloat4x4(&src.world):placement(src,planes[i]);
-            XMStoreFloat4x4(&src.transform, world * view * proj);
+            const auto head=world*view;
+            const XMFLOAT4 curve{planes[i].arcRadians(),1.f/arcSegments,0,0};
+            src.eyes[0].transform.cylinder=curve;
+            if(!display.sbs)XMStoreFloat4x4(&src.eyes[0].transform.matrix,head*proj);
+            else{
+                // Parallel cameras. Move in head space so the baseline
+                // follows yaw, pitch and roll without vertical disparity.
+                for(int eye=0;eye<2;++eye){
+                    const auto offset=XMMatrixTranslation(display.viewOffset(eye),0,0);
+                    src.eyes[eye].transform.cylinder=curve;
+                    XMStoreFloat4x4(&src.eyes[eye].transform.matrix,head*offset*proj);
+                }
+            }
         }
         if(stats.latePose)finishUploads(true);
         paint(false,stats.latePose);
@@ -662,6 +810,9 @@ struct Renderer::State {
             throw winrt::hresult_invalid_argument(L"视场角或屏幕数量不正确");
         if (!drawable) return;
         drawScene(XMVectorSet(x,y,z,w),fov,planes);
+        // Queue the clean head view before drawing the GT-only HUD. The
+        // companion preview renders from the same scene, without controls.
+        capture.draw(device.get(),context.get(),color.get(),width,height,display.sbs);
 #ifdef GT_ZONE_MOTION
         capturePixel();
 #endif
@@ -671,12 +822,16 @@ struct Renderer::State {
         const bool paced=stats.waitable && paceTimer;
         const bool tryNow=stats.latePose && paced && nonblocking;
         stats.submittedAt=Clock::now();
-        auto hr=chain->Present(paced?0:1,tryNow?DXGI_PRESENT_DO_NOT_WAIT:0);
+        // One stereo pair per 60 Hz vblank. The frame-latency wait and
+        // timer stay ahead of the pose poll even on a faster primary panel.
+        const UINT syncInterval=display.sbs || !paced ? 1u : 0u;
+        auto hr=chain->Present(syncInterval,tryNow?DXGI_PRESENT_DO_NOT_WAIT:0);
         if(tryNow && (hr==DXGI_ERROR_INVALID_CALL || hr==DXGI_ERROR_UNSUPPORTED)){
             nonblocking=false;
-            hr=chain->Present(0,0);
+            hr=chain->Present(syncInterval,0);
         }
         stats.presentCpuMs=hostMs(Clock::now()-stats.submittedAt);
+        capture.submitted(hr==S_OK);
         if(tryNow && hr==DXGI_ERROR_WAS_STILL_DRAWING) {
             ++stats.skipped;
             retryPresent=true;
@@ -688,6 +843,8 @@ struct Renderer::State {
         stats.presented=hr==S_OK;
         if(stats.presented){
             ++rendered;
+            if(cursor.target<count)stats.cursorMs=hostMs(stats.submittedAt-cursor.polled);
+            stats.desktopMs=source[0].submissionAge(stats.submittedAt);
             if(lastSubmit!=Clock::time_point{}){
                 stats.intervalMs=hostMs(stats.submittedAt-lastSubmit);
                 if(stats.intervalMs>1500./outputHz)++stats.stalls;
@@ -719,7 +876,8 @@ Renderer::Renderer() = default;
 Renderer::~Renderer() = default;
 
 bool Renderer::start(HWND target, const std::vector<HMONITOR>& sources, std::wstring& error,
-                     unsigned outputHz,const std::vector<unsigned>& sourceHz, HWND mirror, bool prioritizeGT) {
+                     unsigned outputHz,const std::vector<unsigned>& sourceHz, HWND mirror, bool prioritizeGT,
+                     stereo::Config display,bool fastCursor) {
     stop();
     error.clear();
     if (!IsWindow(target) || sources.empty() || sources.size() > RenderStats::maxScreens) {
@@ -730,24 +888,36 @@ bool Renderer::start(HWND target, const std::vector<HMONITOR>& sources, std::wst
         error = L"实屏窗口不可用";
         return false;
     }
+    if(display.sbs){
+        RECT rc{};
+        if(!GetClientRect(target,&rc) || !stereo::fullSize(rc.right,rc.bottom)){
+            error=L"GT全屏窗口必须为3840×1080。";
+            return false;
+        }
+        display.ipdMm=std::clamp(display.ipdMm,stereo::minIpdMm,stereo::maxIpdMm);
+    }
     const wchar_t* step = L"初始化D3D11";
     try {
         auto next = std::make_unique<State>();
-        next->outputHz=outputHz?outputHz:120;
+        next->display=display;
+        next->outputHz=stereo::effectiveHz(display.sbs,outputHz ? outputHz : 120);
         next->paceTimer.attach(CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                                      TIMER_MODIFY_STATE|SYNCHRONIZE));
         next->createGraphics(target, mirror);
+        next->capture.prepare(next->device.get());
         step = L"启动Windows屏幕捕获";
         if (!GraphicsCaptureSession::IsSupported()) {
             error = L"此会话不支持Windows.Graphics.Capture";
             return false;
         }
         next->count = sources.size();
+        fastCursor=fastCursor && next->cursor.init(next->device.get());
         for (size_t i = 0; i < sources.size(); ++i){
             auto& src=next->source[i];
             src.hz=i<sourceHz.size() && sourceHz[i]?std::min(sourceHz[i],next->outputHz):next->outputHz;
             src.phase=next->outputHz-src.hz;
-            next->source[i].open(sources[i], next->bridge);
+            src.open(sources[i],next->bridge,fastCursor);
+            if(src.manualCursor)next->stats.cursorMask|=1u<<i;
         }
         next->prioritize=prioritizeGT;
         if(next->prioritize)next->priority.enable(next->device.as<IDXGIDevice>().get(),next->stats);
@@ -758,6 +928,10 @@ bool Renderer::start(HWND target, const std::vector<HMONITOR>& sources, std::wst
         error = describeError(step);
         return false;
     }
+}
+
+void Renderer::captureTo(gt_capture::Control& control,bool fullSbs,bool audio){
+    if(state)state->capture.attach(control,fullSbs,state->outputHz,audio);
 }
 
 void Renderer::waitForFrame() noexcept {

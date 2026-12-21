@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include "DriverPolicy.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -36,11 +37,13 @@ public:
     bool arrange(const std::vector<DisplayRequest>& requests, std::wstring& error);
     void close() noexcept;
     std::vector<DisplayInfo> screens() const;
+    const driver_cleanup::Retirement& retirement() const { return retirement_; }
     POINT desktopShift() const { return shift_; }
     const std::wstring& cleanupError() const { return cleanupError_; }
     const std::wstring& cleanupWarning() const { return cleanupWarning_; }
 
 private:
+    driver_cleanup::Retirement retirement_{};
     struct RunningDesktop;
     std::shared_ptr<const RunningDesktop> running_;
     POINT shift_{};
@@ -48,4 +51,5 @@ private:
     std::wstring token_, cleanupError_, cleanupWarning_;
     std::vector<DISPLAYCONFIG_PATH_INFO> originalPaths_;
     std::vector<DISPLAYCONFIG_MODE_INFO> originalModes_;
+    std::vector<std::wstring> originalDevices_;
 };

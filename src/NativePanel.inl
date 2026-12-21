@@ -15,7 +15,6 @@ class NativePanel {
     bool dirty=true,building=false;
     int lastPage=-1;
     wstring signature;
-    static constexpr const wchar_t* pages[]={L"空间桌面",L"显示排列",L"头部追踪",L"实时诊断",L"设置",L"关于",L"捐赠"};
     static bool dark(){return theme::dark;}
     static media::SolidColorBrush brush(unsigned rgb){
         return media::SolidColorBrush(winrt::Windows::UI::Color{255,BYTE(rgb>>16),BYTE(rgb>>8),BYTE(rgb)});
@@ -89,23 +88,9 @@ class NativePanel {
         });
         return box;
     }
-    ctl::TextBox number(int id,double value,int decimals,bool enabled=true){
+    ctl::TextBox numberInput(const wstring& initial,bool enabled=true){
         ctl::TextBox t;t.Width(100);t.MaxLength(10);t.IsEnabled(enabled);
-        auto initial=fmt(L"%.*f",decimals,value);
         t.Text(initial);
-        t.LostFocus([this,id,initial](auto const& sender,auto const&){
-            if(building)return;
-            auto field=sender.template as<ctl::TextBox>();
-            wstring s(field.Text());
-            if(s==initial)return;
-            wchar_t* end=nullptr;
-            auto v=wcstod(s.c_str(),&end);
-            if(s.empty() || *end || !app.setValue(id,v)){
-                field.Text(initial);
-                app.message=app.valueError(id);
-            }
-            refresh();
-        });
         t.KeyDown([this](auto const&,ui::Input::KeyRoutedEventArgs const& e){
             if(e.Key()==winrt::Windows::System::VirtualKey::Enter){
                 e.Handled(true);center.Focus(ui::FocusState::Programmatic);
@@ -113,9 +98,30 @@ class NativePanel {
         });
         return t;
     }
-    void toggle(wstring name,int id,bool on,bool enabled=true){
+    bool applyNumber(int id,const wstring& s){
+        wchar_t* end=nullptr;
+        auto v=wcstod(s.c_str(),&end);
+        if(end!=s.c_str() && !*end && app.setValue(id,v))return true;
+        app.message=app.valueError(id);
+        return false;
+    }
+    ctl::TextBox number(int id,double value,int decimals,bool enabled=true){
+        auto initial=fmt(L"%.*f",decimals,value);
+        auto t=numberInput(initial,enabled);
+        t.LostFocus([this,id,initial](auto const& sender,auto const&){
+            if(building)return;
+            auto field=sender.template as<ctl::TextBox>();
+            wstring s(field.Text());
+            if(s==initial)return;
+            if(!applyNumber(id,s))field.Text(initial);
+            refresh();
+        });
+        return t;
+    }
+    ctl::ToggleSwitch toggle(wstring name,int id,bool on,bool enabled=true){
         ctl::ToggleSwitch t;t.OnContent(nullptr);t.OffContent(nullptr);t.MinWidth(0);t.IsOn(on);t.IsEnabled(enabled);
         t.Toggled([this,id](auto const&,auto const&){if(!building)action(id);});row(name,t);
+        return t;
     }
     void countPicker(){
         row(L"虚拟屏数量",combo({L"1块虚拟屏",L"2块虚拟屏",L"3块虚拟屏",L"4块虚拟屏"},app.cfg.count()-1,[this](int n){
@@ -123,6 +129,40 @@ class NativePanel {
             if(app.cfg.linkSpace)layout::sync(app.layoutModel(),app.cfg.plane);
             app.page=1;
         },!app.running));
+    }
+    void displayMode(){
+        auto choices=strip();
+        auto flat=text(L"2D模式"),stereoLabel=text(L"SBS-3D模式");
+        (app.cfg.sbs?flat:stereoLabel).Opacity(.65);
+        ctl::ToggleSwitch toggle;
+        toggle.OnContent(nullptr);toggle.OffContent(nullptr);toggle.MinWidth(0);
+        toggle.IsOn(app.cfg.sbs);toggle.IsEnabled(!app.running);
+        toggle.Toggled([this](auto const& sender,auto const&){
+            if(building || app.running)return;
+            app.message.clear();
+            app.selectMode(sender.template as<ctl::ToggleSwitch>().IsOn());
+            refresh();
+        });
+        choices.Children().Append(flat);choices.Children().Append(toggle);choices.Children().Append(stereoLabel);
+        row(L"显示模式",choices);
+        if(app.cfg.sbs){
+            auto p=strip();
+            ctl::Slider ipd;ipd.Width(250);ipd.Minimum(stereo::minIpdMm);ipd.Maximum(stereo::maxIpdMm);
+            ipd.StepFrequency(1);ipd.Value(app.cfg.ipdMm);ipd.IsEnabled(!app.running);
+            auto value=text(fmt(L"%dmm",app.cfg.ipdMm));value.Width(56);
+            ipd.ValueChanged([this,value](auto const&,auto const& e){
+                if(building || app.running)return;
+                app.setIpd(int(std::lround(e.NewValue())));
+                content(value,fmt(L"%dmm",app.cfg.ipdMm));
+            });
+            ipd.LostFocus([this](auto const&,auto const&){if(!building)app.persist(true);});
+            p.Children().Append(ipd);p.Children().Append(value);
+            row(L"瞳距",p);
+        }
+        if(auto info=app.modeHint()){
+            auto hint=text(info,12);
+            hint.Margin({14,2,14,0});hint.Opacity(.78);add(hint);
+        }
     }
     void home(){
         title(L"连接与输出");
@@ -133,12 +173,13 @@ class NativePanel {
         row(L"画面输出",combo(items,app.hasDesktop?int(app.cfg.output):0,[this](int n){
             app.cfg.output=n && app.hasDesktop?OutputMode::Both:OutputMode::GT;
         },!app.running));
+        displayMode();
         title(L"工作区");countPicker();
         row(L"分辨率与摆放",button(L"显示排列",2));
         toggle(L"自动将GT窗口移到A屏",Console::autoMoveId,app.autoMove);
         if(app.canRecover())add(button(L"找回窗口",Console::recoverId));
         title(L"画面");
-        live(L"虚拟桌面A",[this]{auto d=app.cfg.mode[0];return fmt(L"%d×%d  ·  %uHz",d.width,d.height,d.hz);});
+        live(L"虚拟桌面A",[this]{auto d=app.cfg.mode[0];return fmt(L"%d×%d  ·  %uHz",d.width,d.height,app.cfg.refresh(0));});
         live(L"GPU源纹理",[this]{auto& r=app.diag.rates;return app.diag.live?
             fmt(L"%d×%d   →   %d×%d",r.widths[0],r.heights[0],r.outputWidth,r.outputHeight):wstring(L"原始分辨率");});
     }
@@ -177,6 +218,8 @@ class NativePanel {
         slide(L"运动预测",app.cfg.prediction,15,true);
         if(!o.reading)slide(L"静止稳像强度",app.cfg.stability,100,false);
         else row(L"静止稳像强度",text(L"由阅读防抖接管"));
+        toggle(L"动态稳像",Console::Responsive,o.responsive);
+        toggle(L"防止零偏误校准",Console::GuardBias,o.guardBias);
         row(L"水平视场角(°)",number(fovId,app.cfg.fov,1));
         title(L"实验性功能");
         row(L"阅读防抖",combo({L"关闭",L"低",L"中",L"高",L"极强"},o.reading,[this](int i){app.trackAction(Console::ReadOff+i);}));
@@ -210,6 +253,10 @@ class NativePanel {
             L"M5 1.5H15Q18.5 1.5 18.5 5V15Q18.5 18.5 15 18.5H5Q1.5 18.5 1.5 15V5Q1.5 1.5 5 1.5Z "
             L"M5 3Q3 3 3 5V15Q3 17 5 17H15Q17 17 17 15V5Q17 3 15 3Z "
             L"M4 9.6H6.5L8.3 4.6L11.4 12L12.6 9.6H16V11H13.5L11.3 15.4L8.3 8.4L7.5 11H4Z",
+            // Recording
+            L"M4 3.5H11Q14 3.5 14 6.5V7L17.9 4.5Q19 3.9 19 5.3V14.7Q19 16.1 17.9 15.5L14 13V13.5Q14 16.5 11 16.5H4Q1 16.5 1 13.5V6.5Q1 3.5 4 3.5Z "
+            L"M4 5Q2.5 5 2.5 6.5V13.5Q2.5 15 4 15H11Q12.5 15 12.5 13.5V6.5Q12.5 5 11 5Z "
+            L"M14 8.8L17.5 6.6V13.4L14 11.2Z M5.25 10A2.25 2.25 0 1 0 9.75 10A2.25 2.25 0 1 0 5.25 10Z",
             // Settings
             L"M8 1H12L12.7 3L14 3.6L16 2.8L18.5 6.5L17.2 8.2V11.8L18.5 13.5L16 17.2L14 16.4L12.7 17L12 19H8L7.3 17L6 16.4L4 17.2L1.5 13.5L2.8 11.8V8.2L1.5 6.5L4 2.8L6 3.6L7.3 3Z "
             L"M9 2.5H11L11.5 4L14 5.2L15.5 4.6L16.7 6.4L15.7 7.7V12.3L16.7 13.6L15.5 15.4L14 14.8L11.5 16L11 17.5H9L8.5 16L6 14.8L4.5 15.4L3.3 13.6L4.3 12.3V7.7L3.3 6.4L4.5 4.6L6 5.2L8.5 4Z "
@@ -221,6 +268,7 @@ class NativePanel {
             L"M10 18.5C7 16 1 12 1 7.4C1 2.1 6.5 .3 10 4.3C13.5 .3 19 2.1 19 7.4C19 12 13 16 10 18.5Z "
             L"M10 16.5C6.5 13.7 2.5 10.4 2.5 7.4C2.5 3.2 7 2.6 10 6.8C13 2.6 17.5 3.2 17.5 7.4C17.5 10.4 13.5 13.7 10 16.5Z"
         };
+        static_assert(std::size(paths)==std::size(consolePages));
         wstring markup=L"<PathIcon xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' "
             L"Width='18' Height='18' HorizontalAlignment='Center' VerticalAlignment='Center' "
             L"Data='F0 M0 0L0 0 M20 20L20 20 ";
@@ -361,11 +409,52 @@ class NativePanel {
                 fmt(L"%.3f   /   %.3f   /   %.3f",t.p50,t.p95,t.p99):wstring(L"—");},true);
         };
         latency(L"HID收包至Present",&Diagnostics::submitMs);
+        latency(L"A屏取到新帧至提交",&Diagnostics::desktopMs);
+        latency(L"光标取样到提交",&Diagnostics::cursorMs);
         latency(L"Present调用",&Diagnostics::presentMs);
         latency(L"提交间隔",&Diagnostics::intervalMs);
         latency(L"帧等待",&Diagnostics::waitMs);
         latency(L"WGC取帧与提交复制",&Diagnostics::captureMs);
         live(L"渲染前取姿态",[this]{return fmt(L"跳过提交 %u帧",app.diag.rates.skipped);});
+    }
+    void recordingPage(){
+        title(L"截屏与录屏");
+        auto captureRow=[this](const wchar_t* format,const wchar_t* shortcut,ctl::Button const& b){
+            auto tools=strip();
+            auto keys=text(shortcut,12);keys.Opacity(.74);keys.Margin({0,0,8,0});
+            b.MinWidth(146);
+            tools.Children().Append(keys);tools.Children().Append(b);row(format,tools);
+        };
+        auto shot=button(L"截屏",Console::shotId);
+        auto record=button(L"开始录屏",Console::recordId,true);
+        captureRow(L"PNG",L"Ctrl+Alt+A",shot);
+        captureRow(L"MP4",L"Ctrl+Alt+S",record);
+        auto progress=text(L"");progress.Foreground(accent());row(L"录制状态",progress);
+        title(L"画面与声音");
+        auto full=toggle(L"Full-SBS录制",Console::fullSbsCaptureId,app.cfg.sbs && app.cfg.fullSbsCapture,app.canSwitchCapture());
+        auto sound=toggle(L"录制系统声音",Console::recordAudioId,app.cfg.recordAudio,app.canSwitchAudio());
+        row(L"保存画面",text(app.captureViewLabel()));
+        row(L"录屏帧率",text(L"跟随GT输出"));
+        title(L"保存位置");
+        row(L"Windows桌面",button(L"打开桌面",Console::picturesId));
+        auto last=text(L"");last.MaxWidth(390);last.IsTextSelectionEnabled(true);
+        last.TextAlignment(ui::TextAlignment::Right);row(L"最近保存",last);
+        auto error=text(L"",13);error.Margin({14,3,14,0});
+        error.Foreground(brush(dark()?0xff998c:0xc42b1c));add(error);
+        // Shortcuts and asynchronous file completion also change this page.
+        updates.emplace_back([this,shot,record,full,sound,progress,last,error]{
+            const auto state=app.capturePanelState();
+            shot.IsEnabled(state.canShoot);
+            record.IsEnabled(state.canRecord);
+            full.IsEnabled(app.canSwitchCapture());
+            sound.IsEnabled(app.canSwitchAudio());
+            auto name=winrt::hstring(i18n::tr(state.recordText));
+            if(winrt::unbox_value<winrt::hstring>(record.Content())!=name)record.Content(winrt::box_value(name));
+            content(progress,state.status);
+            if(last.Text()!=winrt::hstring(state.latest))last.Text(state.latest);
+            content(error,state.error);
+            error.Visibility(state.error.empty()?ui::Visibility::Collapsed:ui::Visibility::Visible);
+        });
     }
     void preferences(){
         title(L"显示设置");
@@ -374,13 +463,20 @@ class NativePanel {
             app.language=i18n::Language(n);app.applyLanguage();app.persist(true);
         }));
         toggle(L"GT优先渲染",Console::priorityId,app.cfg.prioritizeGT,!app.running);
+        toggle(L"独立渲染光标",Console::cursorId,app.cfg.fastCursor,!app.running);
         title(L"控制台设置");
         row(L"关闭控制台时",combo(closeLabels,int(app.closeAction),[this](int n){app.closeAction=CloseAction(n);app.persist(true);}));
+        title(L"虚拟显示驱动");
+        row(L"停止后清理驱动内存",combo(cleanupLabels,app.cfg.driverCleanup,[this](int n){
+            app.cfg.driverCleanup=n;app.persist(true);
+        },!app.running));
+        auto hint=text(L"仅在Cherry没有虚拟屏时重启驱动，需要安装版。",12);
+        hint.Margin({14,2,14,0});hint.Opacity(.78);add(hint);
     }
     void about(){
         title(L"关于GT-Zone");
-        row(L"版本",text(L"1.1.0"));row(L"运行架构",text(L"x64    ·    WinUI 3"));
-        row(L"开源许可",button(L"MIT",licenseId));row(L"项目主页",button(L"Roylyl/GT-Zone",homeId));
+        row(L"版本",text(L"1.2.0"));row(L"运行架构",text(L"x64    ·    WinUI 3"));
+        row(L"软件许可",button(L"MITNC-1.0",licenseId));row(L"项目主页",button(L"Roylyl/GT-Zone",homeId));
         title(L"软件更新");
         toggle(L"自动检查更新",autoUpdateId,app.autoUpdates);
         auto p=strip();p.Children().Append(button(L"检查更新",updateId,false,!app.update.status().busy));
@@ -428,27 +524,28 @@ class NativePanel {
         building=true;
         root.RequestedTheme(dark()?ui::ElementTheme::Dark:ui::ElementTheme::Light);
         root.Background(brush(dark()?0x202020:0xf3f3f3));
-        for(int i=0;i<7;++i){
+        for(int i=0;i<int(std::size(consolePages));++i){
             auto item=nav.MenuItems().GetAt(i).as<ctl::NavigationViewItem>();
-            item.Content(label(pages[i]));
+            item.Content(label(consolePages[i]));
             item.Icon().Foreground(accent());
             if(i==app.page)nav.SelectedItem(item);
         }
         updates.clear();body.Children().Clear();
-        caption.Text(i18n::tr(pages[app.page]));
+        caption.Text(i18n::tr(consolePages[app.page]));
         switch(app.page){
             case 0:home();break;
             case 1:layoutPage();break;
             case 2:tracking();break;
             case 3:diagnostics();break;
-            case 4:preferences();break;
-            case 5:about();break;
-            case 6:donations();break;
+            case 4:recordingPage();break;
+            case 5:preferences();break;
+            case 6:about();break;
+            case 7:donations();break;
         }
         if(lastPage!=app.page)scroll.ChangeView(nullptr,winrt::box_value(0.).as<winrt::Windows::Foundation::IReference<double>>(),nullptr,true);
         lastPage=app.page;
         start.Content(label(app.running?L"停止虚拟屏":L"启动空间桌面"));
-        start.IsEnabled(!app.stopping && (app.running || (app.hasGT && app.sample.liveGT() &&
+        start.IsEnabled(!app.stopping && (app.running || (app.hasGT && !app.modeIssue() && app.sample.liveGT() &&
             app.sample.calibration.step==CalStep::Idle)));
         center.Content(label(L"重新居中"));
         building=false;dirty=false;
@@ -468,10 +565,10 @@ public:
         nav.IsBackButtonVisible(ctl::NavigationViewBackButtonVisible::Collapsed);
         nav.IsPaneOpen(true);nav.PaneTitle(L"GT-Zone");
         nav.IsTitleBarAutoPaddingEnabled(false);
-        for(int i=0;i<7;++i){
+        for(int i=0;i<int(std::size(consolePages));++i){
             ctl::NavigationViewItem item;
             item.Icon(navIcon(i));
-            item.Content(label(pages[i]));
+            item.Content(label(consolePages[i]));
             item.Tag(winrt::box_value(i));nav.MenuItems().Append(item);
         }
         nav.ItemInvoked([this](auto const&,ctl::NavigationViewItemInvokedEventArgs const& e){
@@ -511,16 +608,17 @@ public:
         const auto& s=app.sample;
         auto& cal=s.calibration;
         const bool showCal=app.page==2 && app.trackingPage==2;
-        auto key=std::format(L"{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}",
+        auto key=std::format(L"{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}",
             app.page,app.trackingPage,app.diagPage,app.running,app.stopping,app.hasGT,app.hasDesktop,
             s.liveGT(),int(cal.step),showCal && cal.progress>=1,showCal && s.magFresh,
             dark(),int(i18n::detail::active.load()),app.waiting,app.dest.screens.size(),app.canRecover(),
             app.update.status().busy,app.update.status().available,GetTickCount64()<app.exportedUntil,
-            app.layoutDraft.size(),app.gtNote);
+            app.layoutDraft.size(),app.gtNote,app.modeIssue()!=nullptr);
         if(dirty || signature!=key){signature=key;rebuild();}
         for(auto& update:updates)update();
         auto note=!app.message.empty()?app.message:app.running?app.diag.note:L"";
         if(note.empty())note=s.liveGT()?L"已连接雷鸟GT":L"等待设备连接";
+        if(!app.running && app.message.empty() && app.page!=0 && app.modeIssue())note=app.modeIssue();
         if(app.message.empty() && app.running && GetTickCount64()<app.windowNoticeUntil)note=app.windowNotice;
         if(app.message.empty() && !app.layoutDraft.empty())note=L"排列尚未应用";
         if(app.warnFollow && app.running)note=L"检测到空间键，请确认GT仍在Follow模式。";

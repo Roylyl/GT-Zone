@@ -39,7 +39,7 @@ private:
 namespace gt_updates {
 using Status = UpdateCheck::Status;
 using Version = std::array<unsigned,3>;
-constexpr Version current{1,1,0};
+constexpr Version current{1,2,0};
 
 // Called on the console timer, including when its window is hidden.
 struct Schedule {
@@ -116,7 +116,7 @@ inline Status failed(DWORD code = GetLastError()) {
 
 inline Status fetch() {
     auto deadline = GetTickCount64() + 15000;
-    Internet session(WinHttpOpen(L"GT-Zone/1.1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    Internet session(WinHttpOpen(L"GT-Zone/1.2.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session.handle || !WinHttpSetTimeouts(session.handle, 3000, 4000, 4000, 5000)) return failed();
     Internet server(WinHttpConnect(session.handle, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0));

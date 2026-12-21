@@ -5,14 +5,15 @@
 // RegisterHotKey is preferred. Only handle a chord directly when another
 // app already owns it. Do not change any other program's configuration.
 class Hotkeys {
-    static constexpr UINT keys[]={0,'R','P','Q'};
+    static constexpr UINT keys[]={0,'R','P','Q','A','S'};
     inline static HWND owner{};
-    inline static bool busy[4]{},held[4]{};
+    inline static bool busy[6]{},held[6]{};
+    bool capturing{},baseReady{},captureReady{true};
     HHOOK fallback{};
     static LRESULT CALLBACK onKey(int code,WPARAM msg,LPARAM data){
         if(code==HC_ACTION){
             auto key=reinterpret_cast<const KBDLLHOOKSTRUCT*>(data)->vkCode;
-            for(int i=1;i<=3;++i){
+            for(int i=1;i<=5;++i){
                 if(!busy[i] || key!=keys[i])continue;
                 if(msg==WM_KEYUP || msg==WM_SYSKEYUP){
                     if(!held[i])break;
@@ -28,11 +29,9 @@ class Hotkeys {
         }
         return CallNextHookEx(nullptr,code,msg,data);
     }
-public:
-    bool bind(HWND h,Journal& log){
-        owner=h;
+    bool bindRange(int first,int last,Journal& log){
         bool ok=true;
-        for(int i=1;i<=3;++i){
+        for(int i=first;i<=last;++i){
             if(RegisterHotKey(owner,i,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,keys[i]))continue;
             auto error=GetLastError();
             if(error==ERROR_HOTKEY_ALREADY_REGISTERED){
@@ -49,12 +48,36 @@ public:
         }
         return ok;
     }
-    void release(){
-        if(fallback){UnhookWindowsHookEx(fallback);fallback=nullptr;}
-        for(int i=1;i<=3;++i){
+    static void unbind(int first,int last){
+        for(int i=first;i<=last;++i){
             if(!busy[i])UnregisterHotKey(owner,i);
             busy[i]=held[i]=false;
         }
+    }
+public:
+    bool bind(HWND h,Journal& log){
+        owner=h;
+        return baseReady=bindRange(1,3,log);
+    }
+    // Leave other apps' screenshot shortcuts alone outside a live session.
+    bool captureKeys(bool enable,Journal& log){
+        if(enable==capturing)return baseReady && captureReady;
+        capturing=enable;
+        if(enable){
+            captureReady=bindRange(4,5,log);
+            return baseReady && captureReady;
+        }
+        unbind(4,5);
+        captureReady=true;
+        if(fallback && !busy[1] && !busy[2] && !busy[3]){
+            UnhookWindowsHookEx(fallback);fallback=nullptr;
+        }
+        return baseReady;
+    }
+    void release(){
+        if(fallback){UnhookWindowsHookEx(fallback);fallback=nullptr;}
+        unbind(1,capturing?5:3);
+        capturing=false;
         owner=nullptr;
     }
 };

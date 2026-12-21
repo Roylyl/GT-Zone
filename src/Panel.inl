@@ -17,6 +17,53 @@
         return hint;
     }
 // Layout, hit testing and data binding for the native settings pages.
+    bool canSwitchAudio()const{
+        return !session.capture.recording() && !session.capture.finishing();
+    }
+    bool canSwitchCapture()const{
+        return cfg.sbs && !stopping && canSwitchAudio();
+    }
+    const wchar_t* captureViewLabel()const{
+        if(!cfg.sbs)return L"当前视角";
+        return cfg.fullSbsCapture?L"双眼 · 3840×1080":L"左眼 · 1920×1080";
+    }
+    struct CapturePanelState {
+        bool canShoot{},canRecord{},recording{};
+        const wchar_t* recordText{};
+        wstring status,latest,error;
+    };
+    static wstring captureNotice(HRESULT file,HRESULT audio,unsigned skipped){
+        wstring result;
+        auto append=[&](const wstring& item){
+            if(!result.empty())result+=L" · ";
+            result+=item;
+        };
+        if(FAILED(file))append(fmt(L"保存失败（0x%08X）",unsigned(file)));
+        if(FAILED(audio))append(i18n::tr(L"系统声音不可用，仅录画面"));
+        if(skipped)append(fmt(L"录制丢帧%u",skipped));
+        return result;
+    }
+    CapturePanelState capturePanelState()const{
+        const auto& media=session.capture;
+        CapturePanelState s;
+        const bool ready=running && !stopping && diag.live && media.available();
+        const bool saving=media.finishing();
+        s.recording=media.recording();
+        s.canShoot=ready;
+        s.canRecord=ready && !saving;
+        s.recordText=s.recording?L"结束录屏":L"开始录屏";
+        if(saving)s.status=L"正在保存…";
+        else if(media.preparing())s.status=L"准备录屏…";
+        else if(s.recording){
+            const int seconds=media.elapsedSeconds();
+            s.status=fmt(L"录制中 · %02d:%02d:%02d",seconds/3600,seconds/60%60,seconds%60);
+        }else s.status=ready?L"已就绪":L"等待空间桌面";
+        auto path=media.latest();
+        auto slash=path.find_last_of(L"\\/");
+        s.latest=path.empty()?L"—":path.substr(slash==wstring::npos?0:slash+1);
+        s.error=captureNotice(media.error(),media.audioError(),media.skipped());
+        return s;
+    }
     static const wchar_t* magLabel(const ImuSample& s){
         if(!s.magFresh)return L"无有效磁场数据";
         switch(s.magState){
@@ -29,8 +76,15 @@
         }
     }
     vector<DisplayRequest> layoutModel()const{
-        if(!layoutDraft.empty())return layoutDraft;
-        vector<DisplayRequest> ds(cfg.mode,cfg.mode+cfg.count());
+        auto ds=cfg.requests();
+        if(layoutDraft.size()==ds.size()){
+            for(int i=0;i<cfg.count();++i){
+                ds[i].left=layoutDraft[i].left;
+                ds[i].top=layoutDraft[i].top;
+                ds[i].positioned=layoutDraft[i].positioned;
+            }
+            return ds;
+        }
         if(dest.screens.size()==ds.size()){
             for(int i=0;i<cfg.count();++i){
                 auto& r=dest.screens[i].rect;
@@ -47,13 +101,23 @@
         layoutDraft.clear();
         for(auto& d:cfg.mode)d.positioned=false;
     }
+    void saveLayoutPositions(){
+        // The current desktop's effective rates may differ from the saved
+        // ones. Dragging a screen changes only its coordinates.
+        for(int i=0;i<cfg.count();++i){
+            cfg.mode[i].left=layoutDraft[i].left;
+            cfg.mode[i].top=layoutDraft[i].top;
+            cfg.mode[i].positioned=layoutDraft[i].positioned;
+        }
+        if(cfg.linkSpace)layout::sync(layoutDraft,cfg.plane);
+    }
     void applyLayout(){
-        if(layoutDraft.empty())return;
+        if(layoutDraft.size()!=cfg.count())return;
+        layoutDraft=layoutModel();
         if(!layout::valid(physical,layoutDraft)){message=L"请将屏幕边缘相连，并避免重叠。";return;}
         if(running){waiting=true;session.arrange(layoutDraft);}
         else{
-            std::copy(layoutDraft.begin(),layoutDraft.end(),cfg.mode);
-            if(cfg.linkSpace)layout::sync(layoutDraft,cfg.plane);
+            saveLayoutPositions();
             layoutDraft.clear();message.clear();persist(true);
         }
     }
@@ -63,8 +127,8 @@
         auto fit=[&](RECT r){UnionRect(&bounds,&bounds,&r);};
         for(auto r:physical)fit(r);
         for(auto& d:all)fit(layout::rect(d));
-        diagramScale=std::min(620.f/std::max(1L,bounds.right-bounds.left),157.f/std::max(1L,bounds.bottom-bounds.top));
-        int centerX=579+offset,centerY=181;
+        diagramScale=std::min(620.f/std::max(1L,bounds.right-bounds.left),145.f/std::max(1L,bounds.bottom-bounds.top));
+        int centerX=579+offset,centerY=157;
         auto tile=[&](RECT r,int i){
             auto cx=(bounds.left+bounds.right)/2,cy=(bounds.top+bounds.bottom)/2;
             int x=centerX+int(roundf((r.left-cx)*diagramScale)), y=centerY+int(roundf((r.top-cy)*diagramScale));
@@ -101,15 +165,22 @@
     int offsetX()const{return collapsed?-58:0;}
     void setSlider(POINT pt){
         float val=std::clamp((pt.x/scale-(490+offsetX()))/346.f,0.f,1.f);
+        if(slider==widthSliderId || slider==distSliderId){
+            double meters=(minPlaneCm+(maxPlaneCm-minPlaneCm)*double(val))/100.;
+            setPlaneSize(selected,slider==widthSliderId?widthId:distId,snapMeters(meters));
+            return;
+        }
+        if(slider==curveId)return setCurve(selected,int(roundf(maxCurve*val)));
         if(slider==90)cfg.prediction=int(roundf(15*val));
         if(slider==91)cfg.stability=int(roundf(100*val));
+        if(slider==ipdId)setIpd(stereo::minIpdMm+int(roundf((stereo::maxIpdMm-stereo::minIpdMm)*val)));
         change();
     }
     void paint(HDC dc) {
         Canvas c(dc,scale);hits.clear();sample=session.imu.sample();
         int ox=offsetX(),x=212+ox,w=728,sw=collapsed?62:184;
         c.box(0,0,W,H,bg);c.box(0,0,sw,H,side);c.box(sw-1,0,1,H,border);
-        const wchar_t* titles[]={L"空间桌面",L"显示排列",L"头部追踪",L"实时诊断",L"设置",L"关于",L"捐赠"};
+        static_assert(Canvas::Heart+1==std::size(consolePages));
         hits.push_back({9,c.rect(10,8,42,36),{},false});
         if(hover==9)c.box(10,8,42,36,highlight,7);
         c.symbol(Canvas::Sidebar,21,16,21,sidebarBlue);
@@ -117,18 +188,18 @@
             c.icon(19,54,34);
             c.label(61,51,122,39,L"GT-Zone",18,ink,600);
         }
-        for(int i=0;i<int(std::size(titles));++i){
+        for(int i=0;i<int(std::size(consolePages));++i){
             int y=(collapsed?58:107)+i*48;
             hits.push_back({1+i,c.rect(10,y,sw-20,43),{},false});
             if(page==i || hover==i+1)c.box(10,y,sw-20,43,page==i?tone(0xD7E2EF,0x2B425D):highlight,9);
             c.sidebarIcon(i,collapsed?18:20,y+9);
-            if(!collapsed)c.label(53,y,119,43,titles[i],14,ink,page==i?600:400);
+            if(!collapsed)c.label(53,y,119,43,consolePages[i],14,ink,page==i?600:400);
             if(i==5 && update.status().available)c.box(sw-24,y+17,8,8,teal,4);
         }
         bool connected=sample.liveGT();
         c.box(23,H-34,8,8,connected?0x10A37F:0x9298A4,4);
         if(!collapsed)c.label(39,H-44,136,27,connected?L"已连接雷鸟GT":L"等待设备连接",12,dim);
-        c.label(x,20,w,35,titles[page],21,ink,600);
+        c.label(x,20,w,35,consolePages[page],21,ink,600);
         auto heading=[&](int y,const wstring& name){c.label(x+10,y,w-20,24,name,14,ink,600);};
         auto card=[&](int y,int h){c.box(x,y,w,h,border,12);c.box(x+1,y+1,w-2,h-2,cardColor,11);};
         auto line=[&](int y){c.box(x+15,y,w-30,1,border);};
@@ -144,6 +215,19 @@
             c.switchControl(a,y+14,on);
             hits.push_back({id,c.rect(a-8,y+3,55,43),{},false});
         };
+        auto track=[&](int id,int cy,double fraction,bool enabled=true){
+            int a=490+ox,pos=int(std::lround(346*std::clamp(fraction,0.,1.)));
+            c.box(a,cy-2,346,4,border,2);
+            if(pos>3)c.box(a,cy-2,pos,4,enabled?teal:dim,2);
+            c.box(a+pos-10,cy-9,20,21,0xBEC6D0,10);
+            c.box(a+pos-10,cy-10,20,20,0xDFE2E7,10);
+            c.box(a+pos-9,cy-9,18,18,white,9);
+            if(enabled)hits.push_back({id,c.rect(a-10,cy-23,366,46),{},false});
+        };
+        auto range=[&](int id,int cy,int value,int low,int high,const wchar_t* unit,bool enabled=true){
+            track(id,cy,double(value-low)/(high-low),enabled);
+            c.label(x+634,cy-23,75,46,id==curveId?curveLabel(value):fmt(unit,value),14,dim,500,DT_RIGHT);
+        };
         auto tabs=[&](int y){
             for(int i=0;i<cfg.count();++i)button(c,80+i,x+16+55*i,y,49,31,wstring(1,wchar_t('A'+i)),selected==i?teal:light,selected==i?white:ink);
         };
@@ -151,102 +235,115 @@
         const wchar_t* shortcuts[]={L"Ctrl+Alt+P",L"Ctrl+Alt+R",L"Ctrl+Alt+Q"};
         int k=selected*10;
         if(page==0){
-            heading(73,L"连接与输出");
-            card(104,153);
-            row(105,L"眼镜",gtNote,hasGT?teal:dim);line(155);
-            row(156,L"GT头部追踪",connected?fmt(L"追踪中 · %.0fHz",sample.hz):L"等待姿态数据",connected?teal:dim);line(206);
-            row(207,L"画面输出");option(outId,207,outputLabels[int(cfg.output)],!running);
-            heading(289,L"工作区");
-            card(320,154);
-            row(321,L"虚拟屏数量");option(twoId,321,fmt(L"%d块扩展屏",cfg.count()),!running);line(371);
-            row(372,L"分辨率与摆放");
-            button(c,2,x+w-138,379,122,35,L"显示排列",light,teal);line(422);
-            row(423,L"自动将GT窗口移到A屏");
-            button(c,recoverId,x+w-192,430,120,35,L"找回窗口",light,teal,canRecover());
-            toggle(autoMoveId,423,autoMove);
-            heading(490,L"画面");
-            card(521,93);
+            const int bottom=cfg.sbs?312:266;
+            heading(54,L"连接与输出");
+            card(81,bottom-81);
+            row(80,L"眼镜",gtNote,hasGT?teal:dim);line(127);
+            row(126,L"GT头部追踪",connected?fmt(L"追踪中 · %.0fHz",sample.hz):L"等待姿态数据",connected?teal:dim);line(173);
+            row(172,L"画面输出");option(outId,172,outputLabels[int(cfg.output)],!running);line(219);
+            row(218,L"显示模式");
+            int swX=x+w-174;
+            c.label(swX-126,218,114,49,L"2D模式",14,cfg.sbs?dim:ink,500,DT_RIGHT);
+            c.switchControl(swX,232,cfg.sbs);
+            c.label(swX+49,218,110,49,L"SBS-3D模式",14,cfg.sbs?ink:dim,500);
+            if(!running)hits.push_back({modeId,c.rect(swX-8,221,55,43),{},false});
+            if(cfg.sbs){
+                line(265);row(264,L"瞳距");
+                range(ipdId,288,cfg.ipdMm,stereo::minIpdMm,stereo::maxIpdMm,L"%dmm",!running);
+            }
+            if(auto hint=modeHint())c.label(x+14,bottom,w-28,23,hint,12,dim);
+            int area=bottom+50;
+            heading(area-27,L"工作区");
+            card(area,154);
+            row(area+1,L"虚拟屏数量");option(twoId,area+1,fmt(L"%d块扩展屏",cfg.count()),!running);line(area+51);
+            row(area+52,L"分辨率与摆放");
+            button(c,2,x+w-138,area+59,122,35,L"显示排列",light,teal);line(area+102);
+            row(area+103,L"自动将GT窗口移到A屏");
+            button(c,recoverId,x+w-192,area+110,120,35,L"找回窗口",light,teal,canRecover());
+            toggle(autoMoveId,area+103,autoMove);
+            int frame=cfg.sbs?546:510,cy=(frame+616)/2;
+            heading(frame-27,L"画面");
+            card(frame,616-frame);
             wstring stages[]={fmt(L"%d×%d",cfg.mode[0].width,cfg.mode[0].height),
                 diag.live?fmt(L"%d×%d",r.widths[0],r.heights[0]):L"原始分辨率",
                 L"GT 3DoF",diag.live?fmt(L"%d×%d",r.outputWidth,r.outputHeight):outputLabels[int(cfg.output)]};
             const wchar_t* names[]={L"虚拟桌面A",L"GPU源纹理",L"视角",L"画面输出"};
             for(int i=0;i<4;++i){
-                c.label(x+8+180*i,536,170,24,names[i],12,dim,400,DT_CENTER);
-                c.label(x+8+180*i,562,170,28,stages[i],15,ink,600,DT_CENTER);
-                if(i<3)c.symbol(Canvas::Arrow,x+174+180*i,554,19,0x8A98A9);
+                c.label(x+8+180*i,cy-27,170,24,names[i],12,dim,400,DT_CENTER);
+                c.label(x+8+180*i,cy-1,170,28,stages[i],15,ink,600,DT_CENTER);
+                if(i<3)c.symbol(Canvas::Arrow,x+174+180*i,cy-9,19,0x8A98A9);
             }
         }else if(page==1){
             button(c,twoId,x+w-172,20,172,35,fmt(L"%d块虚拟屏",cfg.count()),light,ink,!running,false,true);
-            card(73,257);diagram(c,ox);line(288);
-            button(c,resetId,x+11,293,109,31,L"重置排列",cardColor,teal,!waiting);
-            button(c,linkId,x+132,293,196,31,cfg.linkSpace?L"同步空间布局  ·  开":L"同步空间布局  ·  关",cfg.linkSpace?green:cardColor,teal,!waiting);
-            button(c,applyId,x+w-125,293,112,31,waiting?L"正在应用":L"应用排列",teal,white,!layoutDraft.empty()&&!waiting);
-            card(345,260);
-            tabs(356);
+            card(73,211);diagram(c,ox);line(242);
+            button(c,resetId,x+11,247,109,31,L"重置排列",cardColor,teal,!waiting);
+            button(c,linkId,x+132,247,196,31,cfg.linkSpace?L"同步空间布局  ·  开":L"同步空间布局  ·  关",cfg.linkSpace?green:cardColor,teal,!waiting);
+            button(c,applyId,x+w-125,247,112,31,waiting?L"正在应用":L"应用排列",teal,white,!layoutDraft.empty()&&!waiting);
+            card(298,321);
+            tabs(306);
             auto positions=layoutModel();auto m=positions[selected];
             bool applied=running && layoutDraft.empty() && dest.screens.size()==positions.size();
             if(applied){m.left=dest.screens[selected].rect.left;m.top=dest.screens[selected].rect.top;}
             auto rate=m.hz?fmt(L"%uHz",m.hz):L"—";
             auto state=applied?(dest.screens[selected].primary?L"主屏":L"已生效"):L"计划";
-            c.label(x+245,354,w-260,35,fmt(L"%s %d×%d  ·  %s  ·  (%d, %d)",state,m.width,m.height,rate.c_str(),m.left,m.top),13,dim,400,DT_RIGHT);
-            line(398);row(400,L"桌面分辨率");
+            c.label(x+245,304,w-260,35,fmt(L"%s %d×%d  ·  %s  ·  (%d, %d)",state,m.width,m.height,rate.c_str(),m.left,m.top),13,dim,400,DT_RIGHT);
+            line(343);row(341,L"桌面分辨率");
             wstring mode=L"自定义";
             for(auto& sz:presets)if(d.width==sz[0]&&d.height==sz[1])mode=fmt(L"%d×%d",d.width,d.height);
-            button(c,resId+k,x+298,407,183,35,mode,light,ink,!running,false,true);
-            button(c,wideId+k,x+494,407,95,35,std::to_wstring(d.width),light,ink,!running,true);
-            c.label(x+589,407,26,35,L"×",14,dim,400,DT_CENTER);
-            button(c,highId+k,x+615,407,95,35,std::to_wstring(d.height),light,ink,!running,true);
-            line(450);row(451,L"空间角度");
-            c.label(x+280,451,89,49,L"左右(°)",13,dim);
-            button(c,yawId+k,x+366,458,118,35,fmt(L"%.1f",p.yaw),light,ink,true,true);
-            c.label(x+512,451,81,49,L"上下(°)",13,dim);
-            button(c,pitchId+k,x+592,458,118,35,fmt(L"%.1f",p.pitch),light,ink,true,true);
-            line(501);row(502,L"尺寸与距离");
-            c.label(x+280,502,82,49,L"宽度(m)",13,dim);
-            button(c,widthId+k,x+366,509,118,35,fmt(L"%.2f",p.width),light,ink,true,true);
-            c.label(x+512,502,81,49,L"距离(m)",13,dim);
-            button(c,distId+k,x+592,509,118,35,fmt(L"%.2f",p.distance),light,ink,true,true);
-            line(552);row(553,L"刷新率");
-            button(c,refreshId+k,x+592,560,118,35,applied?rate:fmt(L"%uHz",d.hz),light,ink,!running,false,true);
+            button(c,resId+k,x+298,348,183,35,mode,light,ink,!running,false,true);
+            button(c,wideId+k,x+494,348,95,35,std::to_wstring(d.width),light,ink,!running,true);
+            c.label(x+589,348,26,35,L"×",14,dim,400,DT_CENTER);
+            button(c,highId+k,x+615,348,95,35,std::to_wstring(d.height),light,ink,!running,true);
+            line(389);row(387,L"空间角度");
+            c.label(x+280,387,89,49,L"左右(°)",13,dim);
+            button(c,yawId+k,x+366,394,118,35,fmt(L"%.1f",p.yaw),light,ink,true,true);
+            c.label(x+512,387,81,49,L"上下(°)",13,dim);
+            button(c,pitchId+k,x+592,394,118,35,fmt(L"%.1f",p.pitch),light,ink,true,true);
+            auto sizeRow=[&](int y,const wchar_t* label,int sliderId,int fieldId,double meters){
+                line(y);row(y-2,label);
+                track(sliderId,y+22,(meters*100-minPlaneCm)/(maxPlaneCm-minPlaneCm));
+                button(c,fieldId+k,x+642,y+5,68,35,fmt(L"%.2f",meters),light,ink,true,true);
+            };
+            sizeRow(435,L"宽度(m)",widthSliderId,widthId,p.width);
+            sizeRow(481,L"距离(m)",distSliderId,distId,p.distance);
+            line(527);row(525,fmt(L"%c屏水平弧度",'A'+selected));
+            range(curveId,549,int(p.curve),0,maxCurve,L"%d°");
+            line(573);row(571,L"刷新率");
+            button(c,refreshId+k,x+592,578,118,35,rate,light,ink,!running&&!cfg.sbs,false,!cfg.sbs);
         }else if(page==2){
             const wchar_t* sub[]={L"响应与稳定性",L"轴向校正",L"传感器校准"};
             for(int i=0;i<3;++i)button(c,Response+i,x+w-478+160*i,20,154,35,sub[i],
                 trackingPage==i?green:light,trackingPage==i?teal:ink);
             if(trackingPage==0){
-            heading(73,L"基础设置");
-            card(104,171);
+            heading(62,L"基础设置");
+            card(91,226);
             for(int i=0;i<2;++i){
-                int y=105+i*59;
-                c.label(x+16,y,200,58,i?L"静止稳像强度":L"运动预测",14);
-                int a=490+ox,n=i?cfg.stability:cfg.prediction;
+                int y=92+i*46;
+                c.label(x+16,y,200,46,i?L"静止稳像强度":L"运动预测",14);
+                int n=i?cfg.stability:cfg.prediction;
                 if(i && tracking.reading){
-                    c.label(x+240,y,w-257,58,L"由阅读防抖接管",14,dim,400,DT_RIGHT);line(y+58);continue;
+                    c.label(x+240,y,w-257,46,L"由阅读防抖接管",14,dim,400,DT_RIGHT);line(y+45);continue;
                 }
-                int pos=int(346.f*n/(i?100:15));
-                c.box(a,y+27,346,4,border,2);
-                if(pos>3)c.box(a,y+27,pos,4,teal,2);
-                c.box(a+pos-10,y+20,20,21,0xBEC6D0,10);
-                c.box(a+pos-10,y+19,20,20,0xDFE2E7,10);
-                c.box(a+pos-9,y+20,18,18,white,9);
-                hits.push_back({90+i,c.rect(a-10,y+6,366,46),{},false});
-                c.label(a+356,y,75,58,fmt(i?L"%d%%":L"%dms",n),14,dim,500,DT_RIGHT);line(y+58);
+                range(90+i,y+23,n,0,i?100:15,i?L"%d%%":L"%dms");line(y+45);
             }
-            row(224,L"水平视场角(°)");
-            button(c,fovId,x+w-134,231,118,35,fmt(L"%.1f",cfg.fov),light,ink,true,true);
-            heading(286,L"实验性功能");
-            card(316,301);
-            row(317,L"阅读防抖");
+            row(181,L"动态稳像");toggle(Responsive,181,tracking.responsive);
+            line(227);row(225,L"防止零偏误校准");toggle(GuardBias,225,tracking.guardBias);
+            line(271);row(269,L"水平视场角(°)");
+            button(c,fovId,x+w-134,276,118,35,fmt(L"%.1f",cfg.fov),light,ink,true,true);
+            heading(323,L"实验性功能");
+            card(352,265);
+            row(350,L"阅读防抖");
             const wchar_t* levels[]={L"关闭",L"低",L"中",L"高",L"极强"};
-            for(int i=0;i<5;i++)button(c,ReadOff+i,x+w-426+i*83,325,78,33,levels[i],
+            for(int i=0;i<5;i++)button(c,ReadOff+i,x+w-426+i*83,358,78,33,levels[i],
                 tracking.reading==i?teal:light,tracking.reading==i?white:ink);
-            line(366);row(367,L"阅读保持",tracking.reading?L"":L"先开启阅读防抖");
-            if(tracking.reading)toggle(Hold,367,!tracking.disableHold);
-            line(416);row(417,L"自适应运动预测");toggle(Predict,417,tracking.adaptivePrediction);
-            line(466);row(467,L"静止零偏修正");toggle(Refine,467,tracking.refineBias);
-            line(516);row(517,L"渲染前取姿态");toggle(Late,517,cfg.latePose);
-            line(566);row(567,L"磁力计防漂移");
-            if(tracking.field.valid())toggle(Magnetic,567,tracking.magnetic);
-            else button(c,Wizard,x+w-181,574,165,34,L"前往校准",green,teal);
+            line(396);row(394,L"阅读保持",tracking.reading?L"":L"先开启阅读防抖");
+            if(tracking.reading)toggle(Hold,394,!tracking.disableHold);
+            line(440);row(438,L"自适应运动预测");toggle(Predict,438,tracking.adaptivePrediction);
+            line(484);row(482,L"静止零偏修正");toggle(Refine,482,tracking.refineBias);
+            line(528);row(526,L"渲染前取姿态");toggle(Late,526,cfg.latePose);
+            line(572);row(570,L"磁力计防漂移");
+            if(tracking.field.valid())toggle(Magnetic,570,tracking.magnetic);
+            else button(c,Wizard,x+w-181,577,165,34,L"前往校准",green,teal);
             }else if(trackingPage==1){
             heading(73,L"轴向校正");
             card(104,201);
@@ -329,28 +426,30 @@
             button(c,Timing,x+w-321,20,171,35,L"追踪与延迟",diagPage?green:light,diagPage?teal:ink);
             button(c,logId,x+w-144,20,144,35,L"打开记录文件夹",light,teal);
             if(diagPage){
-                heading(73,L"传感器");card(103,251);
+                heading(64,L"传感器");card(93,221);
                 auto fieldName=magLabel(sample);
-                row(104,L"校准质量",tracking.valid()?fmt(L"%.0f%%   ·   RMS %.3f°/s",tracking.quality*100,tracking.noise):L"未校准");
-                line(153);row(154,L"磁力计",i18n::tr(fieldName)+fmt(L"   ·   %.1fHz",sample.magHz),
+                row(91,L"校准质量",tracking.valid()?fmt(L"%.0f%%   ·   RMS %.3f°/s",tracking.quality*100,tracking.noise):L"未校准");
+                line(137);row(135,L"磁力计",i18n::tr(fieldName)+fmt(L"   ·   %.1fHz",sample.magHz),
                     sample.magState==mag::Status::Disturbed?red:dim);
-                line(203);const auto m=sample.magRaw;
-                row(204,L"磁场XYZ",sample.magFresh?fmt(L"%+.2f    %+.2f    %+.2f µT",m.x,m.y,m.z):L"—");
-                line(253);row(254,L"航向偏差/累计修正",sample.magState==mag::Status::Tracking?
+                line(181);const auto m=sample.magRaw;
+                row(179,L"磁场XYZ",sample.magFresh?fmt(L"%+.2f    %+.2f    %+.2f µT",m.x,m.y,m.z):L"—");
+                line(225);row(223,L"航向偏差/累计修正",sample.magState==mag::Status::Tracking?
                     fmt(L"%+.3f°   /   %+.3f°",sample.magError,sample.magCorrection):fmt(L"—   /   %+.3f°",sample.magCorrection));
-                line(303);row(304,L"阅读保持/预测/融合",connected?i18n::tr(sample.hold?L"保持中":L"跟随")+
+                line(269);row(267,L"阅读保持/预测/融合",connected?i18n::tr(sample.hold?L"保持中":L"跟随")+
                     fmt(L"   /   %.2fms   /   %.1fµs",sample.leadMs,sample.fusionUs):L"—");
-                heading(373,L"软件耗时（ms）");card(404,212);
+                heading(323,L"软件耗时（ms）");card(352,265);
                 const wchar_t* columns[]={L"P50",L"P95",L"P99"};
-                for(int i=0;i<3;++i)c.label(x+w-397+i*130,405,110,36,columns[i],13,dim,500,DT_RIGHT);
-                c.label(x+16,405,250,36,fmt(L"跳过提交 %u帧",r.skipped),13,dim);
-                const wchar_t* names[]={L"HID收包至Present",L"Present调用",L"帧等待",L"WGC取帧与提交复制",L"提交间隔"};
-                LatencySummary values[]={diag.submitMs,diag.presentMs,diag.waitMs,diag.captureMs,diag.intervalMs};
-                for(int i=0;i<5;++i){
-                    auto& t=values[i];int top=442+34*i;
-                    line(top);c.label(x+16,top,282,34,names[i],14);
+                for(int i=0;i<3;++i)c.label(x+w-397+i*130,353,110,32,columns[i],13,dim,500,DT_RIGHT);
+                c.label(x+16,353,250,32,fmt(L"跳过提交 %u帧",r.skipped),13,dim);
+                const wchar_t* names[]={L"HID收包至Present",L"A屏取到新帧至提交",L"光标取样到提交",
+                    L"Present调用",L"提交间隔",L"帧等待",L"WGC取帧与提交复制"};
+                LatencySummary values[]={diag.submitMs,diag.desktopMs,diag.cursorMs,
+                    diag.presentMs,diag.intervalMs,diag.waitMs,diag.captureMs};
+                for(int i=0;i<7;++i){
+                    auto& t=values[i];int top=385+33*i;
+                    line(top);c.label(x+16,top,282,33,names[i],14);
                     double ms[]={t.p50,t.p95,t.p99};
-                    for(int j=0;j<3;++j)c.label(x+w-397+130*j,top,110,34,t.count?fmt(L"%.3f",ms[j]):L"—",14,teal,500,DT_RIGHT,true);
+                    for(int j=0;j<3;++j)c.label(x+w-397+130*j,top,110,33,t.count?fmt(L"%.3f",ms[j]):L"—",14,teal,500,DT_RIGHT,true);
                 }
             }else{
             heading(72,L"USB与姿态");
@@ -384,32 +483,65 @@
             row(568,L"姿态状态",fmt(L"%s   ·   %llu包   ·   %s",sample.status.c_str(),sample.packets,sample.biasCalibrated?L"零偏已校准":L"等待静止"));
             }
         }else if(page==4){
-            heading(73,L"显示设置");
-            card(104,304);
+            auto media=capturePanelState();
+            heading(60,L"截屏与录屏");
+            card(90,145);
+            row(90,L"PNG");
+            c.label(x+w-319,90,110,49,L"Ctrl+Alt+A",13,dim,500,DT_RIGHT);
+            button(c,shotId,x+w-190,97,174,35,L"截屏",light,teal,media.canShoot);
+            line(138);row(138,L"MP4");
+            c.label(x+w-319,138,110,49,L"Ctrl+Alt+S",13,dim,500,DT_RIGHT);
+            button(c,recordId,x+w-190,145,174,35,media.recordText,
+                media.recording?rose:teal,media.recording?red:white,media.canRecord);
+            line(186);row(186,L"录制状态",media.status,media.recording?red:dim);
+            heading(242,L"画面与声音");card(270,193);
+            row(270,L"Full-SBS录制");
+            if(canSwitchCapture())toggle(fullSbsCaptureId,270,cfg.fullSbsCapture);
+            else c.switchControl(x+w-54,284,cfg.sbs && cfg.fullSbsCapture);
+            line(318);row(318,L"录制系统声音");
+            if(canSwitchAudio())toggle(recordAudioId,318,cfg.recordAudio);
+            else c.switchControl(x+w-54,332,cfg.recordAudio);
+            line(366);row(366,L"保存画面",captureViewLabel());
+            line(414);row(414,L"录屏帧率",L"跟随GT输出");
+            heading(471,L"保存位置");card(500,97);
+            row(500,L"Windows桌面");
+            button(c,picturesId,x+w-190,507,174,35,L"打开桌面",light,teal);
+            line(548);row(548,L"最近保存",media.latest);
+            if(!media.error.empty())c.label(x+16,597,w-32,25,media.error,14,red);
+        }else if(page==5){
+            heading(63,L"显示设置");
+            card(93,315);
             const wchar_t* names[]={L"跟随系统",L"浅色模式",L"深色模式"};
             for(int i=0;i<3;++i){
                 int a=x+w*(2*i+1)/6-88;
                 bool selected=int(appearance)==i;
-                hits.push_back({themeId+i,c.rect(a-9,121,194,155),{},false});
+                hits.push_back({themeId+i,c.rect(a-9,101,194,155),{},false});
                 if(selected || hover==themeId+i){
-                    c.box(a-5,127,186,111,selected?teal:dim,12);
-                    c.box(a-3,129,182,107,cardColor,10);
+                    c.box(a-5,107,186,111,selected?teal:dim,12);
+                    c.box(a-3,109,182,107,cardColor,10);
                 }
-                c.preview(a,132,Appearance(i));
-                c.label(a-6,246,188,28,names[i],14,selected?teal:ink,selected?600:400,DT_CENTER);
+                c.preview(a,112,Appearance(i));
+                c.label(a-6,226,188,28,names[i],14,selected?teal:ink,selected?600:400,DT_CENTER);
             }
-            line(289);
-            row(298,L"语言");option(languageId,298,languageLabels[int(language)]);
-            line(347);row(348,L"GT优先渲染");
-            if(!running)toggle(priorityId,348,cfg.prioritizeGT);
-            else c.switchControl(x+w-54,362,cfg.prioritizeGT);
-            heading(442,L"控制台设置");
-            card(473,63);
-            row(480,L"关闭控制台时");option(closeActionId,480,closeLabels[int(closeAction)]);
-        }else if(page==5){
+            line(263);
+            row(263,L"语言");option(languageId,263,languageLabels[int(language)]);
+            line(311);row(311,L"GT优先渲染");
+            if(!running)toggle(priorityId,311,cfg.prioritizeGT);
+            else c.switchControl(x+w-54,325,cfg.prioritizeGT);
+            line(359);row(359,L"独立渲染光标");
+            if(!running)toggle(cursorId,359,cfg.fastCursor);
+            else c.switchControl(x+w-54,373,cfg.fastCursor);
+            heading(421,L"控制台设置");
+            card(450,53);
+            row(452,L"关闭控制台时");option(closeActionId,452,closeLabels[int(closeAction)]);
+            heading(516,L"虚拟显示驱动");
+            card(545,73);
+            row(546,L"停止后清理驱动内存");option(cleanupId,546,cleanupLabels[cfg.driverCleanup],!running);
+            c.label(x+16,591,w-32,21,L"仅在Cherry没有虚拟屏时重启驱动，需要安装版。",12,dim);
+        }else if(page==6){
             heading(73,L"关于GT-Zone");
             card(104,199);
-            row(105,L"版本",L"1.1.0");line(154);
+            row(105,L"版本",L"1.2.0");line(154);
             row(155,L"运行架构",L"x64");line(204);
             auto link=[&](int id,int y,const wchar_t* key,const wchar_t* value){
                 row(y,key);
@@ -417,7 +549,7 @@
                 c.label(x+w-212,y,176,49,value,14,teal,500,DT_RIGHT);
                 c.symbol(Canvas::External,x+w-31,y+16,16,teal);
             };
-            link(licenseId,205,L"开源许可",L"MIT");line(254);
+            link(licenseId,205,L"软件许可",L"MITNC-1.0");line(254);
             link(homeId,255,L"项目主页",L"Roylyl/GT-Zone");
             heading(324,L"软件更新");
             card(355,142);
@@ -432,7 +564,7 @@
             c.box(x+17,574,8,8,recording?0x10A37F:red,4);
             c.label(x+34,550,w-200,57,!recording?L"日志写入失败":GetTickCount64()<exportedUntil?L"已导出日志":L"正在记录",14,recording?ink:red);
             button(c,exportId,x+w-149,561,133,35,L"导出日志",green,teal);
-        }else if(page==6){
+        }else if(page==7){
             heading(73,L"支持GT-Zone");
             card(104,375);
             c.label(x+17,108,w-34,46,L"GT-Zone免费使用，捐赠完全自愿。",14,dim);
@@ -451,6 +583,7 @@
             button(c,paypalId,x+w-199,549,182,38,L"通过PayPal捐赠",teal,white);
         }
         wstring note=!message.empty()?message:running?diag.note:L"";
+        if(!running && message.empty() && page!=0 && modeIssue())note=modeIssue();
         if(message.empty() && running && GetTickCount64()<windowNoticeUntil)note=windowNotice;
         if(message.empty()&&!layoutDraft.empty())note=L"排列尚未应用";
         if(warnFollow&&running)note=L"检测到空间键，请确认GT仍在Follow模式。";
@@ -468,7 +601,7 @@
             }
         }else c.label(x,H-52,408,38,L"快捷键冲突，可在输出窗口按Esc停止",12,red);
         button(c,centerId,x+416,H-51,117,37,L"重新居中",cardColor,ink);
-        button(c,startId,x+547,H-52,181,39,running?L"停止虚拟屏":L"启动空间桌面",running?rose:teal,running?red:white,!stopping && (running || (hasGT && connected && sample.calibration.step==CalStep::Idle)));
+        button(c,startId,x+547,H-52,181,39,running?L"停止虚拟屏":L"启动空间桌面",running?rose:teal,running?red:white,!stopping && (running || (hasGT && !modeIssue() && connected && sample.calibration.step==CalStep::Idle)));
         if(zoom>=0){
             hits.clear();hits.push_back({dismissId,c.rect(0,0,W,H),{},false});
             c.shade(W,H);

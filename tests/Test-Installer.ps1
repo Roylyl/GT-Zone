@@ -5,6 +5,8 @@ $project = Split-Path -Parent $PSScriptRoot
 $root = Join-Path $project ('obj\setup-test-' + [guid]::NewGuid().ToString('N'))
 $setup = Join-Path $root 'GT-Zone-Installer-Test.exe'
 $app = Join-Path $root 'app\GT-Zone.exe'
+$helperDir = Join-Path $root 'GT-Zone Driver Helper'
+$helper = Join-Path $helperDir 'GTZoneDriver.exe'
 $uninstaller = Join-Path $root 'app\Uninstall GT-Zone.exe'
 $links = @('Desktop', 'Start') | ForEach-Object { Join-Path $root "$_\GT-Zone.lnk" }
 
@@ -155,6 +157,7 @@ function Invoke-GTZoneTestWizard([string]$Language,[switch]$Uninstall) {
 
 $winuiFiles = @('Microsoft.WindowsAppRuntime.Bootstrap.dll','WindowsAppSDK.txt') | ForEach-Object { Join-Path $root "app\$_" }
 function Test-GTZoneInstallation {
+    if (!(Test-Path -LiteralPath $helper -PathType Leaf)) { throw "缺少隔离的清理组件 $helper" }
     foreach ($dependency in $winuiFiles) {
         if (!(Test-Path -LiteralPath $dependency -PathType Leaf)) { throw "缺少WinUI组件 $dependency" }
     }
@@ -179,7 +182,7 @@ function Test-GTZoneInstallation {
             }
         }
     } finally { foreach ($item in $icons + $images) { $item.Dispose() } }
-    Write-Output '隔离版安装正常，未自动启动。两个快捷方式和卸载器图标已核对。'
+    Write-Output '隔离版安装正常，未自动启动。清理组件已解包，未注册服务。两个快捷方式和卸载器图标已核对。'
 }
 
 # Rotate languages to catch an uninstaller reusing the installer's language.
@@ -190,7 +193,7 @@ for ($i=0; $i -lt $languages.Count; $i++) {
         Invoke-GTZoneTestWizard $languages[$i]
         Test-GTZoneInstallation
         Invoke-GTZoneTestWizard $languages[($i+1)%$languages.Count] -Uninstall
-        $remaining = @($links + $winuiFiles + @($app,$uninstaller) | Where-Object { Test-Path -LiteralPath $_ })
+        $remaining = @($links + $winuiFiles + @($app,$uninstaller,$helperDir) | Where-Object { Test-Path -LiteralPath $_ })
         if ($remaining.Count) { throw "隔离卸载有残留 $remaining" }
         Write-Output '隔离卸载正常。'
     } finally {

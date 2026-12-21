@@ -109,6 +109,46 @@
         add(view);
     }
 
+    void sizeRow(const wchar_t* name,int i,int id){
+        auto current=[this,i,id]{
+            const auto& p=app.cfg.plane[i];
+            return std::round(double(id==widthId?p.width:p.distance)*100)/100;
+        };
+        auto box=numberInput(fmt(L"%.2f",current()));
+        box.MinWidth(82);box.Width(92);
+        ctl::Slider slider;
+        slider.Width(267);
+        // Anchor the ticks at zero. Only the first stop maps to 0.20 m.
+        slider.Minimum(0);slider.Maximum(maxPlaneCm/100.);
+        slider.StepFrequency(planeStep);slider.SmallChange(planeStep);
+        slider.IsThumbToolTipEnabled(false);
+        slider.Value(current());
+        slider.ValueChanged([this,i,id,current,box](auto const& sender,auto const& e){
+            if(building || i!=app.selected || i>=app.cfg.count())return;
+            // A typed value can fall between ticks. Never quantize it on write-back.
+            if(std::abs(e.NewValue()-current())<.00001)return;
+            const auto value=Console::snapMeters(e.NewValue());
+            app.setPlaneSize(i,id,value);
+            box.Text(fmt(L"%.2f",value));
+            if(e.NewValue()!=value)sender.template as<ctl::Slider>().Value(value);
+        });
+        slider.LostFocus([this](auto const&,auto const&){if(!building)app.persist(true);});
+        box.LostFocus([this,i,id,current,weak=winrt::make_weak(slider)](auto const& sender,auto const&){
+            if(building || i>=app.cfg.count())return;
+            auto field=sender.template as<ctl::TextBox>();
+            wstring s(field.Text());
+            if(s==fmt(L"%.2f",current()))return;
+            if(applyNumber(id+i*10,s)){
+                if(auto track=weak.get())track.Value(current());
+                app.persist(true);
+            }
+            field.Text(fmt(L"%.2f",current()));
+        });
+        auto pair=strip();
+        pair.Children().Append(slider);pair.Children().Append(box);
+        row(name,pair);
+    }
+
     void layoutPage() {
         countPicker();
         const int i=app.selected=std::clamp(app.selected,0,app.cfg.count()-1);
@@ -182,13 +222,21 @@
         orientation.Children().Append(label(L"上下(°)"));
         orientation.Children().Append(field(pitchId,plane.pitch,1));
         row(L"空间角度",orientation);
-        auto size=strip();
-        size.Children().Append(label(L"宽度(m)"));
-        size.Children().Append(field(widthId,plane.width,2));
-        size.Children().Append(label(L"距离(m)"));
-        size.Children().Append(field(distId,plane.distance,2));
-        row(L"尺寸与距离",size);
-        if(live)row(L"刷新率",text(rate));
+        sizeRow(L"宽度(m)",i,widthId);
+        sizeRow(L"距离(m)",i,distId);
+        auto arc=strip();
+        ctl::Slider curve;curve.Width(267);curve.Maximum(maxCurve);curve.StepFrequency(1);
+        curve.Value(plane.curve);
+        auto angle=text(Console::curveLabel(int(plane.curve)));angle.Width(92);
+        curve.ValueChanged([this,i,angle](auto const&,auto const& e){
+            if(building || i!=app.selected || i>=app.cfg.count())return;
+            app.setCurve(i,int(std::lround(e.NewValue())));
+            content(angle,Console::curveLabel(int(app.cfg.plane[i].curve)));
+        });
+        curve.LostFocus([this](auto const&,auto const&){if(!building)app.persist(true);});
+        arc.Children().Append(curve);arc.Children().Append(angle);
+        row(fmt(L"%c屏水平弧度",'A'+i),arc);
+        if(live || app.cfg.sbs)row(L"刷新率",text(rate));
         else {
             vector<wstring> rates;
             int current=0;
@@ -197,7 +245,7 @@
                 rates.push_back(fmt(L"%uHz",hz));
             }
             row(L"刷新率",combo(rates,current,[this,i](int n){
-                if(!app.running && i<app.cfg.count() && n>=0 && n<int(std::size(refreshRates)))
+                if(!app.running && !app.cfg.sbs && i<app.cfg.count() && n>=0 && n<int(std::size(refreshRates)))
                     app.cfg.mode[i].hz=refreshRates[n];
             },!app.running));
         }
