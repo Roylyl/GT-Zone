@@ -8,11 +8,14 @@
 
 <p align="center">
   <a href="https://github.com/Roylyl/GT-Zone/releases"><img src="https://img.shields.io/badge/version-2.0.0-1677e8?style=flat-square" alt="版本2.0.0"></a>
-  <a href="#安装windows版"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-475569?style=flat-square" alt="Windows 11 x64"></a>
-  <a href="#安装macos版"><img src="https://img.shields.io/badge/platform-macOS%2014%2B-475569?style=flat-square" alt="macOS 14及以上"></a>
+  <a href="https://github.com/Roylyl/GT-Zone/stargazers"><img src="https://img.shields.io/github/stars/Roylyl/GT-Zone?style=flat-square&amp;logo=github&amp;label=Stars&amp;color=cc8b12" alt="GitHub收藏数"></a>
+  <a href="https://github.com/Roylyl/GT-Zone/releases"><img src="https://img.shields.io/github/downloads/Roylyl/GT-Zone/total?style=flat-square&amp;label=Downloads&amp;color=16846c" alt="GitHub各版本发行附件累计下载量"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-475569?style=flat-square" alt="MITNC-1.0许可"></a>
+  <br>
+  <a href="#安装windows版"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-1677e8?style=flat-square" alt="Windows 11 x64"></a>
+  <a href="#安装macos版"><img src="https://img.shields.io/badge/platform-macOS%2014%2B-475569?style=flat-square&amp;logo=apple" alt="macOS 14及以上"></a>
   <a href="docs/GT.md"><img src="https://img.shields.io/badge/RayNeo%20GT-3DoF-1677e8?style=flat-square" alt="雷鸟GT头部追踪"></a>
-  <a href="#画面与刷新率"><img src="https://img.shields.io/badge/display-4K%20%2F%20120Hz-1677e8?style=flat-square" alt="4K虚拟桌面与120Hz刷新率"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-16846c?style=flat-square" alt="MITNC-1.0许可"></a>
+  <a href="#画面与刷新率"><img src="https://img.shields.io/badge/display-4K%20%2F%20120Hz-475569?style=flat-square" alt="4K虚拟桌面与120Hz刷新率"></a>
 </p>
 
 <p align="center">
@@ -93,9 +96,16 @@
 
 在“空间桌面”选择虚拟屏数量，再打开“显示排列”。灰色代表已有显示器，蓝色代表虚拟屏。点选屏幕或下方的A至D标签，即可调整对应屏幕。
 
-| Windows | macOS |
-| --- | --- |
-| [![Windows显示排列与A屏宽度、距离设置](docs/images/布局.png)](docs/images/布局.png) | [![macOS显示排列与虚拟屏参数](docs/images/macos-layout.png)](docs/images/macos-layout.png) |
+<table width="100%">
+  <tr>
+    <th width="50%" align="center">Windows</th>
+    <th width="50%" align="center">macOS</th>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top"><a href="docs/images/布局.png"><img src="docs/images/布局.png" width="100%" alt="Windows显示排列与A屏宽度、距离设置"></a></td>
+    <td width="50%" align="center" valign="top"><a href="docs/images/macos-layout.png"><img src="docs/images/macos-layout.png" width="100%" alt="macOS显示排列与虚拟屏参数"></a></td>
+  </tr>
+</table>
 
 | 想调整的内容 | 操作 |
 | --- | --- |
@@ -125,9 +135,16 @@
 2. 在系统显示器设置中选中GT，选择3840×1080、60Hz。Windows还需确认“活动信号模式”为3840×1080。虚拟屏A可以继续使用3840×2160。
 3. 在“空间桌面→显示模式”切到“SBS-3D模式”，按实际瞳距调整滑块。范围为50至80mm，默认64mm。启动空间桌面后，可在“显示排列”里分别调节各屏的观看距离。
 
-| Windows | macOS |
-| --- | --- |
-| [![Windows空间桌面的SBS-3D模式与瞳距设置](docs/images/控制台.png)](docs/images/控制台.png) | [![macOS空间桌面的SBS-3D模式与瞳距设置](docs/images/macos-desktop.png)](docs/images/macos-desktop.png) |
+<table width="100%">
+  <tr>
+    <th width="50%" align="center">Windows</th>
+    <th width="50%" align="center">macOS</th>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top"><a href="docs/images/控制台.png"><img src="docs/images/控制台.png" width="100%" alt="Windows空间桌面的SBS-3D模式与瞳距设置"></a></td>
+    <td width="50%" align="center" valign="top"><a href="docs/images/macos-desktop.png"><img src="docs/images/macos-desktop.png" width="100%" alt="macOS空间桌面的SBS-3D模式与瞳距设置"></a></td>
+  </tr>
+</table>
 
 立体感来自虚拟屏在空间中的位置，屏幕上的普通网页、游戏和视频仍是原有内容。切回2D时，先停止空间桌面，再把眼镜和控制台都切回2D。各屏会恢复之前的刷新率设置。
 
@@ -153,9 +170,16 @@
 
 GT-Zone通过USB读取眼镜的3DoF姿态。以4K虚拟屏和1080p的GT输出为例，Windows通过Windows.Graphics.Capture采集桌面，macOS通过ScreenCaptureKit采集。Direct3D 11和Metal都能保留整张3840×2160纹理，按头部姿态直接采样可见区域，再输出1920×1080画面。放大屏幕后，转头就能看到原先在视野外的内容。
 
-| 直接从4K纹理取景 | 先把整屏缩到1080p再放大 |
-| --- | --- |
-| ![直接采样4K纹理的局部](docs/images/direct-4k.png) | ![整屏先缩至1080p再放大的局部](docs/images/scaled-1080p.png) |
+<table width="100%">
+  <tr>
+    <th width="50%" align="center">直接从4K纹理取景</th>
+    <th width="50%" align="center">先把整屏缩到1080p再放大</th>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top"><a href="docs/images/direct-4k.png"><img src="docs/images/direct-4k.png" width="100%" alt="直接采样4K纹理的局部"></a></td>
+    <td width="50%" align="center" valign="top"><a href="docs/images/scaled-1080p.png"><img src="docs/images/scaled-1080p.png" width="100%" alt="整屏先缩至1080p再放大的局部"></a></td>
+  </tr>
+</table>
 
 2D模式下，只要有一块虚拟屏设为120Hz，启动时就会检查GT在当前分辨率下能否使用120Hz，必要时临时切换刷新率。“设置”里的“GT优先渲染”和“独立渲染光标”默认开启。即使桌面内容没有变化，光标和头部视角也能独立更新。
 
@@ -207,9 +231,16 @@ macOS默认使用`Control+Shift`（⌃⇧）。可在“设置→全局快捷键
 - 外观和语言默认跟随系统，也可单独选择浅色或深色模式，以及简体中文、繁體中文或English。Windows安装和卸载向导自动使用系统语言。
 - 默认在启动时检查更新，之后每小时检查一次，控制台最小化后继续检查。可在“关于”中关闭自动检查、手动检查或查看发行说明。
 
-| Windows | macOS |
-| --- | --- |
-| [![Windows设置页中的光标与驱动内存清理选项](docs/images/设置.png)](docs/images/设置.png) | [![macOS设置页中的全局快捷键与系统权限](docs/images/macos-settings.png)](docs/images/macos-settings.png) |
+<table width="100%">
+  <tr>
+    <th width="50%" align="center">Windows</th>
+    <th width="50%" align="center">macOS</th>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top"><a href="docs/images/设置.png"><img src="docs/images/设置.png" width="100%" alt="Windows设置页中的光标与驱动内存清理选项"></a></td>
+    <td width="50%" align="center" valign="top"><a href="docs/images/macos-settings.png"><img src="docs/images/macos-settings.png" width="100%" alt="macOS设置页中的全局快捷键与系统权限"></a></td>
+  </tr>
+</table>
 
 ## Windows驱动管理
 
