@@ -9,7 +9,8 @@
 namespace topology {
 inline bool isCherry(const std::wstring& path) {
     auto pos=path.find(L'#');
-    return pos!=path.npos && !_wcsnicmp(path.c_str()+pos,L"#CHY0000#",9);
+    return pos!=path.npos && (!_wcsnicmp(path.c_str()+pos,L"#CHY0000#",9) ||
+                             !_wcsnicmp(path.c_str()+pos,L"#PSCCDD0#",9));
 }
 inline UINT refreshHz(DISPLAYCONFIG_RATIONAL rate,const DISPLAYCONFIG_VIDEO_SIGNAL_INFO* signal) {
     // A path may leave its refresh unspecified even with an active target timing.

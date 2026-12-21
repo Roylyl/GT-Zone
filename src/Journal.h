@@ -57,7 +57,7 @@ public:
         if(dir.empty())return;
         path=dir+L"\\GT-Zone.csv";previous=dir+L"\\GT-Zone.previous.csv";
         open();
-        event("app",L"GT-Zone 1.2.0启动");
+        event("app",L"GT-Zone 2.0.0启动");
     }
     void event(std::string_view type,const wstring& detail){
         if(ready())row(type,detail,std::string(std::count(header.begin(),header.end(),',')-3,','));

@@ -5,6 +5,10 @@
 #include "Renderer.h"
 #include "Camera.h"
 #include "PoseTiming.h"
+#include "ImuTrace.h"
+// Use exactly the same internal Fusion decoder as ImuProbe. The motion
+// target includes this translation unit instead of separately linking it.
+#include "../src/Imu.cpp"
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <dxgi1_5.h>
@@ -13,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cwchar>
+#include <optional>
 #include <thread>
 
 #pragma comment(lib, "d3dcompiler.lib")
@@ -20,6 +25,76 @@
 namespace {
 using Clock=std::chrono::steady_clock;
 using namespace std::chrono_literals;
+
+// Decode before changing the display layout. During rendering the latest
+// report is selected by its recorded arrival time, never by frame number.
+struct Replay {
+    struct Entry {
+        Clock::duration offset;
+        PoseSample sample;
+    };
+    std::vector<Entry> entries;
+    Clock::duration start{};
+
+    bool load(const wchar_t* path,bool cursorCompare){
+        trace::Reader reader;
+        if(!reader.open(path) || reader.count()>1000000)return false;
+        entries.reserve(size_t(reader.count()));
+        std::optional<Fusion> fusion;
+        TrackingOptions options{.responsive=true,.guardBias=true};
+        ImuSample state;
+        for(uint64_t n=0;n<reader.count();++n){
+            trace::Frame f{};
+            if(!reader.read(f))return false;
+            if(!fusion || state.generation!=f.generation){
+                fusion.emplace();
+                state=ImuSample{};
+                state.generation=f.generation;
+                state.connected=state.tracking=state.gt=true;
+            }
+            const auto offset=std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(f.ns));
+            if(!fusion->update(f.report.data(),Clock::time_point{}+1s+offset,state,
+                              cursorCompare?15:6,cursorCompare?100:65,options))return false;
+            entries.push_back({offset,state});
+        }
+        if(entries.back().offset<6s)return false;
+        // Some recordings begin with several seconds of calibration. Keep
+        // two seconds of lead-in and reserve a complete timed run afterwards.
+        for(const auto& e:entries){
+            if(e.offset>=2s && e.offset+5s<=entries.back().offset && e.sample.speedDps>=30.f){
+                start=e.offset-2s;
+                break;
+            }
+        }
+        printf("GTIM: %zu reports, %.2f s; replay from %.3f s at 1x, including 2 s warmup.\n",
+            entries.size(),hostMs(entries.back().offset)/1000.,hostMs(start)/1000.);
+        return true;
+    }
+    bool read(Clock::time_point epoch,Clock::time_point now,size_t& index,ImuSample& sample) const {
+        const auto due=start+(now-epoch);
+        if(due>entries.back().offset)return false;
+        while(index+1<entries.size() && entries[index+1].offset<=due)++index;
+        const auto& item=entries[index];
+        const auto age=due-item.offset;
+        if(age>=350ms)return false;
+        static_cast<PoseSample&>(sample)=item.sample;
+        sample.receivedAt=now-age;
+        sample.lastTick=GetTickCount64()-std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
+        return true;
+    }
+};
+
+const topology::Output* outputFor(const topology::Snapshot& snapshot,bool replay){
+    if(!replay)return snapshot.gt();
+    // Match a built-in panel before considering another physical desktop.
+    // Never use the virtual source or a GT in replay mode.
+    for(size_t i=0;i<snapshot.outputs.size();++i){
+        const auto& o=snapshot.outputs[i];
+        if(o.desktop && !o.glasses && topology::isEmbedded(snapshot.paths[i].targetInfo.outputTechnology))
+            return &o;
+    }
+    return snapshot.desktop();
+}
 
 struct Overlay {
     HWND h{};
@@ -169,17 +244,20 @@ void report(const char* label,const LatencyWindow& window){
 }
 
 bool test(const DisplayInfo& screen,unsigned hz,bool late,const std::vector<pose::Quaternion>& input,Imu* imu,
-          bool priority,unsigned passes,bool uncapped,bool sbs,bool cursor=false,float curve=0){
+          bool priority,unsigned passes,bool uncapped,bool sbs,bool cursor=false,float curve=0,
+          const Replay* replay=nullptr){
     topology::Snapshot desktop;
-    if(!desktop.read() || !desktop.gt() || desktop.mirrored())return false;
-    const auto& gt=*desktop.gt();
-    if(stereo::modeError(sbs,gt.rect,gt.signalWidth,gt.signalHeight))return false;
+    if(!desktop.read() || desktop.mirrored())return false;
+    const auto target=outputFor(desktop,replay!=nullptr);
+    if(!target || target->monitor==screen.monitor)return false;
+    const auto& gt=*target;
+    if(!replay && stereo::modeError(sbs,gt.rect,gt.signalWidth,gt.signalHeight))return false;
     const auto display=std::find_if(desktop.outputs.begin(),desktop.outputs.end(),
         [&](const auto& o){return o.monitor==screen.monitor;});
     if(display==desktop.outputs.end())return false;
-    printf("requested %u Hz | A %dx%d @ (%ld,%ld) %u Hz | GT %ldx%ld %u Hz\n",hz,
+    printf("requested %u Hz | A %dx%d @ (%ld,%ld) %u Hz | %s %ldx%ld %u Hz\n",hz,
         screen.width,screen.height,screen.rect.left,screen.rect.top,display->hz,
-        gt.rect.right-gt.rect.left,gt.rect.bottom-gt.rect.top,gt.hz);
+        replay?"physical panel":"GT",gt.rect.right-gt.rect.left,gt.rect.bottom-gt.rect.top,gt.hz);
 
     std::atomic<unsigned> submitted{};
     std::atomic<HRESULT> failure{S_OK};
@@ -195,7 +273,10 @@ bool test(const DisplayInfo& screen,unsigned hz,bool late,const std::vector<pose
     }
     std::vector<Plane> planes{{0,0,2.4f,1.5f,curve}};
     printf("Horizontal arc %.0f deg\n",curve);
-    auto measure=Clock::now()+2s;
+    const auto epoch=Clock::now();
+    auto measure=epoch+2s;
+    size_t replayIndex=0,replayBegin=0;
+    float peakDps=0;
     unsigned previous=0,changes=0,samples=0,draws=0,initial=0,attempts=0,fast=0,initialStalls=0;
     Camera camera;
     unsigned generation=imu ? imu->poseSample().generation : 0;
@@ -209,6 +290,7 @@ bool test(const DisplayInfo& screen,unsigned hz,bool late,const std::vector<pose
         const bool warmup=now<measure;
         if(!warmup && !attempts){
             measure=now;
+            replayBegin=replayIndex;
             initial=submitted.load();
             initialStalls=renderer.stats().stalls;
         }
@@ -218,10 +300,17 @@ bool test(const DisplayInfo& screen,unsigned hz,bool late,const std::vector<pose
         Clock::time_point usedAt{};
         const auto posePoll=Clock::now();
         auto q=input[attempts];
-        if(imu) {
-            auto sample=imu->poseSample();
-            pose_timing::align(sample,Clock::now());
-            if(!sample.liveGT() || sample.generation!=generation){
+        if(imu || replay) {
+            ImuSample sample;
+            if(replay){
+                if(!replay->read(epoch,posePoll,replayIndex,sample)){
+                    puts("GTIM exhausted or interrupted; discarding this run.");
+                    return false;
+                }
+                if(!warmup)peakDps=std::max(peakDps,sample.speedDps);
+            }else sample=imu->poseSample();
+            pose_timing::align(sample,replay?posePoll:Clock::now());
+            if(!sample.liveGT() || (imu && sample.generation!=generation)){
                 puts("HID stream interrupted; discarding this run.");
                 return false;
             }
@@ -255,13 +344,17 @@ bool test(const DisplayInfo& screen,unsigned hz,bool late,const std::vector<pose
     double seconds=std::chrono::duration<double>(Clock::now()-measure).count();
     auto stats=renderer.stats();
     printf("%s | %s poses %u | presented %u | skipped %u | late path %u\n",
-        late?"late":"baseline",imu?"HID":"synthetic",attempts,draws,attempts-draws,fast);
+        late?"late":"baseline",imu?"HID":replay?"GTIM":"synthetic",attempts,draws,attempts-draws,fast);
     printf("scheduling %s | MMCSS %d | CPU boost %d | GPU priority %+d | stalls after warmup %u\n",
         priority?"priority":"original",int(stats.mmcss),int(stats.cpuBoost),stats.gpuPriority,stats.stalls-initialStalls);
     if(imu){
         auto reading=imu->sample();
         printf("GT IMU %.1f Hz, last sample age %llu ms\n",reading.hz,GetTickCount64()-reading.lastTick);
         report("Host HID receipt -> Present",hid);
+    }else if(replay){
+        printf("GTIM advanced %zu reports; peak %.2f deg/s. Recorded input timing, no live HID.\n",
+               replayIndex-replayBegin,peakDps);
+        report("Replay timestamp -> Present",hid);
     }
     report("Pose poll -> Present",software);
     report("CPU in Present",present);
@@ -273,14 +366,15 @@ bool test(const DisplayInfo& screen,unsigned hz,bool late,const std::vector<pose
     report("GetCursorInfo -> Present",pointer);
     printf("%.3f s | producer %.2f fps | render %.2f fps | sampled %.2f fps | %s %.2f/s\n",
         seconds,(submitted.load()-initial)/seconds,draws/seconds,samples/seconds,
-        imu?"centre pixel transitions (includes head motion)":"changed desktop frames",changes/seconds);
+        (imu || replay)?"centre pixel transitions (includes head motion)":"changed desktop frames",changes/seconds);
     printf("last interval: WGC %.2f fps | renderer %.2f fps | texture %dx%d -> %dx%d\n",
         stats.captureFps[0],stats.fps,stats.widths[0],stats.heights[0],stats.outputWidth,stats.outputHeight);
     if(stats.dxgiFps>=0)printf("last interval: DXGI %.2f fps\n",stats.dxgiFps);
     else puts("last interval: DXGI statistics unavailable");
     // A wearer can look away from the centre marker. Its colour transitions
     // only measure content rate on the deterministic centre-facing path.
-    return (imu ? hid.summary().count>0 : changes>0) && (!late || fast==draws) && display->hz==hz &&
+    return ((imu || replay) ? hid.summary().count>0 : changes>0) && (!late || fast==draws) && display->hz==hz &&
+        (!replay || (replayIndex>replayBegin && stats.captureFps[0]>0 && submitted.load()>initial)) &&
         stats.widths[0]==screen.width && stats.heights[0]==screen.height &&
         stats.outputWidth==gt.rect.right-gt.rect.left && stats.outputHeight==gt.rect.bottom-gt.rect.top;
 }
@@ -304,12 +398,14 @@ int wmain(int argc,wchar_t** argv){
     int height=argc>2?_wtoi(argv[2]):2160;
     bool compare=false,late=false,live=false,priorityCompare=false,uncapped=false,sbs=false;
     bool cursorCompare=false,wide=false;
+    const wchar_t* tracePath=nullptr;
     int curve=0;
     unsigned passes=0;
     for(int i=3;i<argc;++i){
         if(!wcscmp(argv[i],L"--compare"))compare=true;
         else if(!wcscmp(argv[i],L"--late"))late=true;
         else if(!wcscmp(argv[i],L"--live"))live=true;
+        else if(!wcscmp(argv[i],L"--replay") && i+1<argc && !tracePath)tracePath=argv[++i];
         else if(!wcscmp(argv[i],L"--cursor-compare"))cursorCompare=true;
         else if(!wcscmp(argv[i],L"--wide"))wide=true;
         else if(!wcscmp(argv[i],L"--curve") && i+1<argc){
@@ -327,19 +423,28 @@ int wmain(int argc,wchar_t** argv){
         else return 2;
     }
     if(priorityCompare && (compare || late || live)){
-        puts("--priority-compare uses synthetic poses and a fixed sampling path; omit --compare, --late and --live.");
+        puts("--priority-compare uses a fixed sampling path; omit --compare, --late and --live.");
         return 2;
     }
     if((late && compare) || hz<1 || hz>240 || (height!=1080 && height!=1440 && height!=2160))return 2;
     if((cursorCompare && (compare || priorityCompare)) || (wide && height!=1440))return 2;
+    std::optional<Replay> replay;
+    if(tracePath){
+        if(live || sbs){puts("--replay requires 2D output without --live.");return 2;}
+        replay.emplace();
+        if(!replay->load(tracePath,cursorCompare)){
+            puts("Invalid or too short GTIM recording (minimum 6 seconds).");return 2;
+        }
+    }
     hz=stereo::effectiveHz(sbs,hz);
     topology::Snapshot before;
-    if(!before.read() || !before.gt() || before.mirrored()){
-        puts("Independent GT display required");return 2;
+    if(!before.read() || !outputFor(before,replay.has_value()) || before.mirrored()){
+        puts(replay?"Independent non-GT physical display required":"Independent GT display required");return 2;
     }
-    const auto& gt=*before.gt();
-    printf("GT signal %ux%u, %u Hz, %s\n",gt.signalWidth,gt.signalHeight,gt.hz,sbs?"Full SBS":"2D");
-    if(stereo::modeError(sbs,gt.rect,gt.signalWidth,gt.signalHeight) || (sbs && gt.hz!=stereo::refreshHz)){
+    const auto& gt=*outputFor(before,replay.has_value());
+    printf("%s signal %ux%u, %u Hz, %s\n",replay?"Physical display":"GT",
+           gt.signalWidth,gt.signalHeight,gt.hz,sbs?"Full SBS":"2D");
+    if(!replay && (stereo::modeError(sbs,gt.rect,gt.signalWidth,gt.signalHeight) || (sbs && gt.hz!=stereo::refreshHz))){
         puts("Requested mode does not match active GT signal");return 2;
     }
     std::unique_ptr<Imu> imu;
@@ -358,7 +463,7 @@ int wmain(int argc,wchar_t** argv){
     }
     DisplayRequest request{wide?3840:height*16/9,height};
     request.hz=hz;
-    if(!sbs && before.outputs.size()==2 && !before.gt()->primary && before.gt()->rect.bottom==0){
+    if(!replay && !sbs && before.outputs.size()==2 && !gt.primary && gt.rect.bottom==0){
         for(auto& o:before.outputs)if(o.primary){
             request.positioned=true;request.left=o.rect.right;
             request.top=(o.rect.bottom-height)/2;
@@ -374,19 +479,21 @@ int wmain(int argc,wchar_t** argv){
         auto screens=displays.screens();
         // Repeat the identical ordered pose sequence. Video activity and OS/GPU
         // scheduling are live. Pixel sampling is included on both paths.
-        unsigned rate=before.gt()->hz ? before.gt()->hz : hz;
+        unsigned rate=gt.hz ? gt.hz : hz;
         std::vector<pose::Quaternion> poses;
         for(unsigned i=0;i<std::min(512u,rate*4);++i)
             poses.push_back(pose::fromAngles({std::sin(3.f*i/rate),0,0}));
-        puts(live?"Live HID. Motion varies between runs. Host software only, not motion-to-photon latency.":
+        const auto recorded=replay?&*replay:nullptr;
+        puts(replay?"GTIM replay, prefused; physical panel output. No live HID, GT or optical latency measurement.":
+             live?"Live HID. Motion varies between runs. Host software only, not motion-to-photon latency.":
                   "Host software only; synthetic orientation, no HID or optical latency.");
         if(uncapped)puts("Producer Present sync interval 0. Measured producer rate counts submissions.");
         if(passes)printf("Producer workload: animated full-resolution terrain and a frame marker, %u draws per frame.\n",passes);
         if(priorityCompare)puts("Scheduling comparison: original, then prioritized. Identical pose input; live OS and GPU scheduling.");
         ok=screens.size()==1 && screens[0].height==height && screens[0].width==request.width &&
-           test(screens.front(),hz,late,poses,imu.get(),!priorityCompare,passes,uncapped,sbs,false,float(curve));
-        if(ok && (compare || priorityCompare))ok=test(screens.front(),hz,compare,poses,imu.get(),true,passes,uncapped,sbs,false,float(curve));
-        if(ok && cursorCompare)ok=test(screens.front(),hz,late,poses,imu.get(),true,passes,uncapped,sbs,true,float(curve));
+           test(screens.front(),hz,late,poses,imu.get(),!priorityCompare,passes,uncapped,sbs,false,float(curve),recorded);
+        if(ok && (compare || priorityCompare))ok=test(screens.front(),hz,compare,poses,imu.get(),true,passes,uncapped,sbs,false,float(curve),recorded);
+        if(ok && cursorCompare)ok=test(screens.front(),hz,late,poses,imu.get(),true,passes,uncapped,sbs,true,float(curve),recorded);
     }catch(const winrt::hresult_error& e){
         printf("D3D or window error 0x%08X\n",unsigned(e.code().value));
     }

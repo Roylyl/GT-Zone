@@ -12,7 +12,7 @@ class Yuv {
     winrt::com_ptr<ID3D11PixelShader> ps,lumaPS,chromaPS;
     winrt::com_ptr<ID3D11Texture2D> source,packed;
     winrt::com_ptr<ID3D11ShaderResourceView> view;
-    winrt::com_ptr<ID3D11RenderTargetView> target;
+    winrt::com_ptr<ID3D11RenderTargetView> target,scene;
     UINT width{},height{};
     bool planar{};
     void shaders(ID3D11Device* device){
@@ -79,7 +79,7 @@ class Yuv {
         D3D11_TEXTURE2D_DESC d{};
         d.Width=w;d.Height=h;d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
         d.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
-        d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
         winrt::check_hresult(device->CreateTexture2D(&d,nullptr,source.put()));
         winrt::check_hresult(device->CreateShaderResourceView(source.get(),nullptr,view.put()));
     }
@@ -88,8 +88,13 @@ public:
         if(!ps)shaders(device);
     }
     void releaseTextures(){
-        target=nullptr;view=nullptr;source=nullptr;packed=nullptr;
+        scene=nullptr;target=nullptr;view=nullptr;source=nullptr;packed=nullptr;
         planar=false;
+    }
+    ID3D11RenderTargetView* sceneTarget(ID3D11Device* device,UINT w,UINT h){
+        prepareSource(device,w,h);
+        if(!scene)winrt::check_hresult(device->CreateRenderTargetView(source.get(),nullptr,scene.put()));
+        return scene.get();
     }
     bool prepareGpu(ID3D11Device* device,UINT w,UINT h) noexcept {
         if(!device || w<2 || h<2 || ((w|h)&1))return false;
@@ -127,7 +132,7 @@ private:
     void convert(ID3D11DeviceContext* ctx,ID3D11Resource* frame,ID3D11RenderTargetView* y,ID3D11RenderTargetView* uv){
         // Called after the scene's endPass. No render targets or SRVs bound.
         D3D11_BOX region{0,0,0,width,height,1};
-        ctx->CopySubresourceRegion(source.get(),0,0,0,0,frame,0,&region);
+        if(frame!=source.get())ctx->CopySubresourceRegion(source.get(),0,0,0,0,frame,0,&region);
         winrt::com_ptr<ID3D11VertexShader> prevVS;
         winrt::com_ptr<ID3D11PixelShader> prevPS;
         ctx->VSGetShader(prevVS.put(),nullptr,nullptr);

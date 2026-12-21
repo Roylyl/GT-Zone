@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include "DriverPolicy.h"
+#include "GTToolSession.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -36,6 +37,7 @@ public:
     // Move the active screens without replacing any driver monitors or modes.
     bool arrange(const std::vector<DisplayRequest>& requests, std::wstring& error);
     void close() noexcept;
+    bool healthy() const noexcept { return adapter_ && adapter_->healthy(); }
     std::vector<DisplayInfo> screens() const;
     const driver_cleanup::Retirement& retirement() const { return retirement_; }
     POINT desktopShift() const { return shift_; }
@@ -48,7 +50,9 @@ private:
     std::shared_ptr<const RunningDesktop> running_;
     POINT shift_{};
     std::vector<int> ids_;
-    std::wstring token_, cleanupError_, cleanupWarning_;
+    std::unique_ptr<gt_tool::Session> adapter_;
+    bool configured_{};
+    std::wstring cleanupError_, cleanupWarning_;
     std::vector<DISPLAYCONFIG_PATH_INFO> originalPaths_;
     std::vector<DISPLAYCONFIG_MODE_INFO> originalModes_;
     std::vector<std::wstring> originalDevices_;

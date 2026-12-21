@@ -3,6 +3,7 @@
 #include <shlobj.h>
 #include <winrt/base.h>
 #include <atomic>
+#include <format>
 #include <cstdio>
 #include <share.h>
 #include <mutex>
@@ -16,7 +17,7 @@
 #include "Topology.h"
 #include "GTRefresh.h"
 #include "Stereo.h"
-#include "DriverCleanup.h"
+#include "GTToolService.h"
 
 using std::wstring;
 using std::vector;
@@ -50,6 +51,7 @@ struct Settings {
     bool prioritizeGT{true};
     bool fastCursor{true};
     bool fullSbsCapture{};
+    unsigned recordingHeight{2160},recordingFps{60},recordingEye{};
     bool recordAudio{true};
     int driverCleanup=driver_cleanup::automatic;
     int number=1,prediction=6,stability=65;
@@ -138,6 +140,7 @@ class Session {
         bool lastLate=false, measured=false;
         ULONGLONG nextSummary=0;
         while(!cancel) {
+            if(!displays.healthy()){error=L"虚拟显示驱动已断开";break;}
             vector<DisplayRequest> pending;
             {std::lock_guard lock(guard);pending.swap(requestedLayout);}
             if(!pending.empty()) {
@@ -220,7 +223,7 @@ class Session {
             Settings cfg;
             {std::lock_guard lock(guard);cfg=settings;}
             std::copy_n(cfg.plane,initial.count(),planes.begin());
-            renderer.captureTo(capture,cfg.fullSbsCapture,cfg.recordAudio);
+            renderer.captureTo(capture,cfg.fullSbsCapture,cfg.recordAudio,cfg.recordingHeight,cfg.recordingFps,cfg.recordingEye);
             if(cfg.latePose)renderer.waitForFrame(cfg.fov,planes);
             else renderer.waitForFrame();
             if(cancel)break;
@@ -234,6 +237,14 @@ class Session {
                 note(L"正在恢复捕获 · "+error);error.clear(); Sleep(450);continue;
             }
             auto stats=renderer.stats();
+            // The GT signal stays at 60 Hz in SBS. Between two successful
+            // presents, a faster single-eye movie gets a fresh pose of its own.
+            if(stats.presented && renderer.waitForVideo() && !cancel && displays.healthy()){
+                auto extra=imu.poseSample();
+                pose_timing::align(extra,std::chrono::steady_clock::now());
+                auto pose=camera.read(extra,cfg.axes);
+                renderer.drawVideo(pose.x,pose.y,pose.z,pose.w,cfg.fov,planes);
+            }
             now=GetTickCount64();
             bool ready=std::all_of(stats.widths,stats.widths+initial.count(),[](int width){return width>0;});
             if(ready) {
@@ -310,10 +321,11 @@ class Session {
             if(!gtMode.restore())error+=L" GT刷新率恢复失败。";
             // Best effort. A cleanup issue must not fail display restoration
             // or cause an error dialog on the UI thread during shutdown.
-            if(initialized && displays.retirement().before){
+            if(initialized && cancel && error.empty() && !ending && displays.retirement().restored &&
+               displays.retirement().removedAll && cfg.driverCleanup!=driver_cleanup::off){
                 try {
-                    auto report=driver_cleanup::finish(displays.retirement(),cfg.driverCleanup,
-                                                       cancel && error.empty(),ending);
+                    auto result=gt_tool::service({cfg.driverCleanup==driver_cleanup::always?L"always":L"auto"});
+                    auto report=std::format(L"GT-Tool cleanup policy={} result={}",cfg.driverCleanup,result);
                     std::lock_guard lock(guard);
                     status.driverReport=std::move(report);
                 } catch(...) {}

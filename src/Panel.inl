@@ -18,14 +18,36 @@
     }
 // Layout, hit testing and data binding for the native settings pages.
     bool canSwitchAudio()const{
-        return !session.capture.recording() && !session.capture.finishing();
+        return !stopping && !session.capture.recording() && !session.capture.finishing();
     }
     bool canSwitchCapture()const{
-        return cfg.sbs && !stopping && canSwitchAudio();
+        return cfg.sbs && canSwitchAudio();
     }
-    const wchar_t* captureViewLabel()const{
-        if(!cfg.sbs)return L"当前视角";
-        return cfg.fullSbsCapture?L"双眼 · 3840×1080":L"左眼 · 1920×1080";
+    bool videoPair()const{return cfg.sbs && cfg.recordingEye==0;}
+    bool canSetVideo()const{return !videoPair() && canSwitchAudio();}
+    unsigned videoHeight()const{return videoPair()?1080u:cfg.recordingHeight;}
+    unsigned videoFps()const{return videoPair()?60u:cfg.recordingFps;}
+    int videoSizeIndex()const{return videoHeight()==1080?0:videoHeight()==1440?1:2;}
+    int videoRateIndex()const{return videoFps()==120?2:videoFps()==90?1:0;}
+    wstring videoSizeLabel()const{
+        return videoPair()?L"Full-SBS · 3840×1080":recordingSizes[videoSizeIndex()];
+    }
+    void setVideoChoice(int id,int index){
+        if(index<0 || index>=3)return;
+        if(id==recordingEyeId && canSwitchCapture())cfg.recordingEye=index;
+        else if(!canSetVideo())return;
+        else if(id==recordingSizeId)cfg.recordingHeight=presets[index][1];
+        else if(id==recordingRateId)cfg.recordingFps=refreshRates[index];
+        else return;
+        persist(true);
+    }
+    wstring captureViewLabel()const{
+        return cfg.sbs?screenshotViews[cfg.fullSbsCapture]:wstring(L"当前视角");
+    }
+    void setScreenshotView(int index){
+        if(!canSwitchCapture() || index<0 || index>1)return;
+        cfg.fullSbsCapture=index==1;
+        persist(true);
     }
     struct CapturePanelState {
         bool canShoot{},canRecord{},recording{};
@@ -494,15 +516,25 @@
             button(c,recordId,x+w-190,145,174,35,media.recordText,
                 media.recording?rose:teal,media.recording?red:white,media.canRecord);
             line(186);row(186,L"录制状态",media.status,media.recording?red:dim);
-            heading(242,L"画面与声音");card(270,193);
-            row(270,L"Full-SBS录制");
-            if(canSwitchCapture())toggle(fullSbsCaptureId,270,cfg.fullSbsCapture);
-            else c.switchControl(x+w-54,284,cfg.sbs && cfg.fullSbsCapture);
-            line(318);row(318,L"录制系统声音");
-            if(canSwitchAudio())toggle(recordAudioId,318,cfg.recordAudio);
-            else c.switchControl(x+w-54,332,cfg.recordAudio);
-            line(366);row(366,L"保存画面",captureViewLabel());
-            line(414);row(414,L"录屏帧率",L"跟随GT输出");
+            const int spacing=cfg.sbs?39:48;
+            heading(242,L"画面与声音");card(270,cfg.sbs?196:193);
+            int pref=270;
+            auto preference=[&](const wchar_t* label){
+                if(pref!=270)line(pref);
+                int y=pref-(49-spacing)/2;
+                pref+=spacing;
+                row(y,label);
+                return y;
+            };
+            if(cfg.sbs){
+                option(recordingEyeId,preference(L"录屏画面"),recordingEyes[cfg.recordingEye],canSwitchCapture());
+            }
+            option(recordingSizeId,preference(L"录屏分辨率"),videoSizeLabel(),canSetVideo());
+            option(recordingRateId,preference(L"录屏帧率"),recordingRates[videoRateIndex()],canSetVideo());
+            const int sound=preference(L"录制系统声音");
+            if(canSwitchAudio())toggle(recordAudioId,sound,cfg.recordAudio);
+            else c.switchControl(x+w-54,sound+14,cfg.recordAudio);
+            option(fullSbsCaptureId,preference(L"截屏画面"),captureViewLabel(),canSwitchCapture());
             heading(471,L"保存位置");card(500,97);
             row(500,L"Windows桌面");
             button(c,picturesId,x+w-190,507,174,35,L"打开桌面",light,teal);
@@ -535,13 +567,15 @@
             card(450,53);
             row(452,L"关闭控制台时");option(closeActionId,452,closeLabels[int(closeAction)]);
             heading(516,L"虚拟显示驱动");
-            card(545,73);
-            row(546,L"停止后清理驱动内存");option(cleanupId,546,cleanupLabels[cfg.driverCleanup],!running);
-            c.label(x+16,591,w-32,21,L"仅在Cherry没有虚拟屏时重启驱动，需要安装版。",12,dim);
+            card(545,78);
+            row(540,L"停止后清理驱动内存");option(cleanupId,540,cleanupLabels[cfg.driverCleanup],!running);
+            c.label(x+16,583,w-320,39,driver.label(),14,ink);
+            button(c,checkDriverId,x+w-297,586,132,33,L"检查驱动",cardColor,ink,!driver.checking());
+            button(c,repairDriverId,x+w-157,586,144,33,L"重装驱动",cardColor,ink,!running && !stopping && driver.repairable());
         }else if(page==6){
             heading(73,L"关于GT-Zone");
             card(104,199);
-            row(105,L"版本",L"1.2.0");line(154);
+            row(105,L"版本",L"2.0.0");line(154);
             row(155,L"运行架构",L"x64");line(204);
             auto link=[&](int id,int y,const wchar_t* key,const wchar_t* value){
                 row(y,key);
@@ -587,6 +621,7 @@
         if(message.empty() && running && GetTickCount64()<windowNoticeUntil)note=windowNotice;
         if(message.empty()&&!layoutDraft.empty())note=L"排列尚未应用";
         if(warnFollow&&running)note=L"检测到空间键，请确认GT仍在Follow模式。";
+        if(page==5 && message.empty() && !driverNote.empty())note=driverNote;
         if(stopping)note=L"正在停止捕获并移回窗口…";
         c.label(x+2,623,w-4,29,note,12,!message.empty()?red:dim);
         c.box(sw,H-65,W-sw,1,border);
@@ -601,7 +636,7 @@
             }
         }else c.label(x,H-52,408,38,L"快捷键冲突，可在输出窗口按Esc停止",12,red);
         button(c,centerId,x+416,H-51,117,37,L"重新居中",cardColor,ink);
-        button(c,startId,x+547,H-52,181,39,running?L"停止虚拟屏":L"启动空间桌面",running?rose:teal,running?red:white,!stopping && (running || (hasGT && !modeIssue() && connected && sample.calibration.step==CalStep::Idle)));
+        button(c,startId,x+547,H-52,181,39,running?L"停止虚拟屏":L"启动空间桌面",running?rose:teal,running?red:white,!stopping && !driver.repairing() && (running || (hasGT && !modeIssue() && connected && sample.calibration.step==CalStep::Idle)));
         if(zoom>=0){
             hits.clear();hits.push_back({dismissId,c.rect(0,0,W,H),{},false});
             c.shade(W,H);

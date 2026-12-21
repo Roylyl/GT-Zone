@@ -1,11 +1,10 @@
 #include "Displays.h"
-#include "CherryPipe.h"
+#include "GTToolService.h"
 #include "Topology.h"
 #include "WindowTransfer.h"
 #include <dwmapi.h>
 #include <roapi.h>
-#include <winrt/Windows.Data.Json.h>
-#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/base.h>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -19,7 +18,6 @@
 #pragma comment(lib, "dwmapi.lib")
 
 namespace {
-using namespace winrt::Windows::Data::Json;
 using std::wstring;
 using std::vector;
 
@@ -39,55 +37,22 @@ struct Apartment {
     throw text;
 }
 
-using cherry::Pipe;
 
 bool hasId(const vector<int>& ids, int id) {
     return std::find(ids.begin(), ids.end(), id) != ids.end();
 }
 
-vector<int> matching(const JsonArray& state, const wstring& token, const vector<int>& ids) {
-    vector<int> result;
-    for (auto const& value : state) {
-        auto entry = value.GetObject();
-        int id = static_cast<int>(entry.GetNamedNumber(L"id"));
-        if (hasId(ids, id) && entry.GetNamedString(L"name", L"") == token + std::to_wstring(id))
-            result.push_back(id);
-    }
-    return result;
-}
-
-JsonObject definition(int id, const wstring& token, const DisplayRequest& d) {
-    JsonArray rates, modes;
-    rates.Append(JsonValue::CreateNumberValue(d.hz));
-    JsonObject mode;
-    mode.SetNamedValue(L"width", JsonValue::CreateNumberValue(d.width));
-    mode.SetNamedValue(L"height", JsonValue::CreateNumberValue(d.height));
-    mode.SetNamedValue(L"refresh_rates", rates);
-    modes.Append(mode);
-    JsonObject screen;
-    screen.SetNamedValue(L"id", JsonValue::CreateNumberValue(id));
-    screen.SetNamedValue(L"name", JsonValue::CreateStringValue(token + std::to_wstring(id)));
-    screen.SetNamedValue(L"enabled", JsonValue::CreateBooleanValue(true));
-    screen.SetNamedValue(L"modes", modes);
-    return screen;
-}
-
-// Virtual-display-rs uses CHY0000 for every EDID. Resolve the unique serial
-// from the device instance to prevent a concurrent hotplug claiming our screen.
-int serialFor(wstring path) {
-    if (path.size() < 21 || _wcsnicmp(path.c_str(), LR"(\\?\DISPLAY#CHY0000#)", 20)) return -1;
-    auto pos = path.find_last_of(L'#');
-    if (pos == wstring::npos || pos <= 20) return -1;
-    path = path.substr(4, pos - 4);
-    std::replace(path.begin(), path.end(), L'#', L'\\');
-    auto key = LR"(SYSTEM\CurrentControlSet\Enum\)" + path + LR"(\Device Parameters)";
-    std::array<BYTE, 4096> bytes;
-    DWORD n = sizeof bytes;
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), L"EDID", RRF_RT_REG_BINARY, nullptr, bytes.data(), &n)
-        != ERROR_SUCCESS || n < 16) return -1;
-    int serial{};
-    std::memcpy(&serial, bytes.data() + 12, sizeof serial);
-    return serial;
+// Parsec VDD exposes one PSCCDD0 port per monitor. Its EDID serial is
+// shared, so identify the connector by UID rather than creation order.
+int serialFor(const wstring& path) {
+    constexpr wchar_t prefix[]=LR"(\\?\DISPLAY#PSCCDD0#)";
+    if (_wcsnicmp(path.c_str(),prefix,std::size(prefix)-1))return -1;
+    const auto uid=path.find(L"&UID");
+    if(uid==wstring::npos)return -1;
+    const wchar_t* begin=path.c_str()+uid+4;
+    wchar_t* end{};
+    const auto value=wcstoul(begin,&end,10);
+    return end!=begin && *end==L'#' && value>=256 && value<272 ? int(value-256):-1;
 }
 
 struct Target {
@@ -305,7 +270,7 @@ struct Topology {
             for (auto path : all) {
                 auto& src = path.sourceInfo;
                 auto& out = path.targetInfo;
-                if (!out.targetAvailable || out.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI) continue;
+                if (!out.targetAvailable) continue; // Match the signed adapter's monitor ID below.
                 if (std::any_of(combined.begin(), combined.end(), [&](const auto& other) {
                     auto& s = other.sourceInfo;
                     return s.adapterId.LowPart == src.adapterId.LowPart &&
@@ -319,8 +284,7 @@ struct Topology {
                 out.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
                 out.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
                 out.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
-                // The driver advertises one rate. Let Windows choose its exact
-                // rational timing while resolving this as-yet unknown target mode.
+                // Establish an independent path first, then apply the exact rate.
                 out.refreshRate = {};
                 out.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
                 DISPLAYCONFIG_MODE_INFO mode{};
@@ -601,7 +565,7 @@ struct Displays::RunningDesktop {
 };
 
 vector<DisplayInfo> Displays::screens() const {
-    if (ids_.empty()) return {};
+    if (ids_.empty() || !healthy()) return {};
     Topology t;
     return t.read() ? t.find(ids_) : vector<DisplayInfo>{};
 }
@@ -617,28 +581,27 @@ bool Displays::create(const vector<DisplayRequest>& requests, wstring& error) {
         for (const auto& r : requests)
             if (r.width < 320 || r.height < 200 || r.width > 8192 || r.height > 8192)
                 fail(L"虚拟屏宽高需在320×200到8192×8192之间");
-            else if (r.hz != 60 && r.hz != 90 && r.hz != 120)
+            else if (r.hz != 60 && r.hz != 90 && r.hz != 120
+#ifdef GT_ZONE_MOTION
+                     && r.hz!=144
+#endif
+                    )
                 fail(L"虚拟屏支持60Hz、90Hz或120Hz");
-        GUID session{};
-        winrt::check_hresult(CoCreateGuid(&session));
-        wchar_t uuid[40]{};
-        StringFromGUID2(session, uuid, 40);
-        token_ = L"GT-Zone-" + wstring(uuid) + L"-";
-
-        // Notify replaces the full list. Retain the driver's own JSON for all other clients.
-        Pipe pipe;
-        auto state = pipe.state();
-        // Observe the existing connection. No polling or extra pipe traffic during rendering.
-        retirement_.begin(driver_memory::read(pipe.hostId()),state.Size());
-        vector<int> taken;
-        for (auto const& entry : state) taken.push_back(int(entry.GetObject().GetNamedNumber(L"id")));
-        vector<int> chosen;
-        for (int id = 15; id >= 0 && chosen.size() < requests.size(); --id) {
-            if (hasId(taken, id)) continue;
-            state.Append(definition(id, token_, requests[chosen.size()]));
-            chosen.push_back(id);
+        // The service only writes validated modes in the driver's five
+        // documented slots. It never receives paths or arbitrary registry data.
+        std::vector<wstring> args{L"modes"};
+        bool needsModes=false;
+        for(const auto& r:requests){
+            args.push_back(std::to_wstring(r.width)+L"x"+std::to_wstring(r.height)+L"x"+std::to_wstring(r.hz));
+            needsModes |= (r.hz==120 || r.hz==90);
         }
-        if (chosen.size() != requests.size()) fail(L"Cherry驱动没有足够的空闲接口");
+        auto code=gt_tool::service(args);
+        configured_=code==ERROR_SUCCESS;
+        if(!configured_ && (needsModes || code!=ERROR_SERVICE_DOES_NOT_EXIST)){
+            if(code==ERROR_DISK_FULL)fail(L"GT-Tool自定义模式已满");
+            if(code==ERROR_BUSY)fail(L"GT-Tool正在使用中");
+            fail(L"无法设置GT-Tool显示模式",code);
+        }
         Topology before;
         if (!before.read()) fail(L"无法获取当前Windows桌面");
         auto expected = before.plan({}, requests);
@@ -648,23 +611,24 @@ bool Displays::create(const vector<DisplayRequest>& requests, wstring& error) {
         const bool primaryA = before.active.size() == 1 && before.active.front().glasses;
         const POINT shift = primaryA ? before.makePrimaryA(expected) : POINT{};
         running_.reset();
-        ids_ = std::move(chosen);
-        pipe.update(L"Notify", state);
+        adapter_=std::make_unique<gt_tool::Session>();
+        adapter_->start();
+        for(size_t i=0;i<requests.size();++i)ids_.push_back(adapter_->add());
         Topology t;
         auto until = GetTickCount64() + 6500;
         bool extended = false;
         while (!t.read() || !t.complete(before, ids_)) {
             if (GetTickCount64() >= until) {
                 if (t.find(ids_).size() == ids_.size()) fail(L"无法同时启用原显示器和虚拟屏，正在还原桌面");
-                fail(L"没有检测到独立扩展屏，请检查Cherry驱动、分辨率和Windows显示设置");
+                fail(L"没有检测到独立扩展屏，请检查GT-Tool、分辨率和Windows显示设置");
             }
             if (!extended && GetTickCount64() >= until - 5800) {
-                if (matching(pipe.state(), token_, ids_).size() != ids_.size()) fail(L"驱动状态已被其他程序更改");
+                if (!adapter_->healthy()) fail(L"驱动状态已被其他程序更改");
                 extended = before.extend(ids_, expected);
             }
             Sleep(90);
         }
-        if (matching(pipe.state(), token_, ids_).size() != ids_.size()) fail(L"驱动状态已被其他程序更改");
+        if (!adapter_->healthy()) fail(L"驱动状态已被其他程序更改");
         t.place(ids_, expected, requests, &before);
         until = GetTickCount64() + 2000;
         while (!t.read() || !t.matches(before, ids_, expected)) {
@@ -695,7 +659,7 @@ bool Displays::arrange(const vector<DisplayRequest>& requests, wstring& error) {
     try {
         if (ids_.empty() || requests.size() != ids_.size()) fail(L"请保持运行中的屏幕数量");
         Apartment init;
-        if (matching(Pipe{}.state(), token_, ids_).size() != ids_.size())
+        if (!adapter_ || !adapter_->healthy())
             fail(L"虚拟屏已断开或属于其他会话");
         Topology initial;
         if (!initial.read()) fail(L"无法读取Windows当前布局");
@@ -751,13 +715,10 @@ bool Displays::arrange(const vector<DisplayRequest>& requests, wstring& error) {
 void Displays::close() noexcept {
     cleanupError_.clear();
     cleanupWarning_.clear();
-    if (ids_.empty()) return;
+    if (!adapter_ && !configured_)return;
     try {
         Apartment init;
-        Pipe pipe;
-        auto state = pipe.state();
-        auto own = matching(state, token_, ids_);
-        retirement_.check(pipe.hostId(),own.size(),ids_.size(),state.Size());
+        auto own=ids_;
         if (!own.empty()) {
             Topology t;
             bool read = false;
@@ -767,7 +728,11 @@ void Displays::close() noexcept {
             }
             bool restore = false;
             MovePlan windows;
-            if (read) {
+            if (!healthy()) {
+                // The port numbers may belong to another session now.
+                own.clear();
+                cleanupWarning_=L"驱动未确认回收本次虚拟屏";
+            } else if (read) {
                 cleanupWarning_ = windows.run(t, own);
                 if ((shift_.x || shift_.y) && windows.destination) {
                     windows.removed = {windows.destination};
@@ -781,32 +746,24 @@ void Displays::close() noexcept {
             } else {
                 cleanupWarning_ = L"未能读取退出前显示布局，无法确认窗口位置，已跳过模式恢复";
             }
-            // Re-read after moving windows. A disconnected/reused ID must never be removed.
-            state = pipe.state();
-            own = matching(state, token_, ids_);
-            retirement_.check(pipe.hostId(),own.size(),ids_.size(),state.Size());
             if (!own.empty()) {
-                JsonArray remove;
-                for (int id : own) remove.Append(JsonValue::CreateNumberValue(id));
-                pipe.update(L"Remove", remove);
+                bool removed=true;
+                for (auto it=own.rbegin();it!=own.rend();++it)
+                    if(!adapter_->remove(*it))removed=false;
+                adapter_.reset();
                 auto until = GetTickCount64() + 4500;
-                bool confirmed = false;
                 int stable = 0;
                 do {
                     Sleep(100);
-                    if (!confirmed) {
-                        auto remaining=pipe.state();
-                        confirmed = matching(remaining, token_, ids_).empty();
-                        if(confirmed)retirement_.removedAll=remaining.Size()==0;
-                    }
-                    if (confirmed && t.read() &&
+                    if (t.read() &&
                         std::none_of(t.active.begin(), t.active.end(), [&](const auto& m){return hasId(own, m.serial);})) {
                         if (++stable == 3) break;
                     } else stable = 0;
                 } while (GetTickCount64() < until);
-                if (!confirmed) fail(L"驱动未确认回收本次虚拟屏");
+                if (!removed)cleanupWarning_+=L" 驱动未确认回收本次虚拟屏";
+                retirement_.removedAll=removed;
                 if (stable < 3) fail(L"Windows仍在切换显示布局");
-                if (restore) {
+                if (restore && removed) {
                     retirement_.restored=t.restore(originalPaths_, originalModes_, originalDevices_) && running_;
                     if ((shift_.x || shift_.y) && t.read() && t.active.size()==1 &&
                         t.active.front().glasses && t.active.front().info.primary)
@@ -814,9 +771,16 @@ void Displays::close() noexcept {
                 }
             }
         }
-        ids_.clear();
-        shift_ = {};
     } catch (...) {
         cleanupError_ = exceptionText();
+    }
+    adapter_.reset();
+    ids_.clear();
+    shift_ = {};
+    if(configured_){
+        configured_=false;
+        try {
+            if(gt_tool::service({L"restore"}))cleanupWarning_+=L" GT-Tool显示模式恢复失败";
+        }catch(...){cleanupError_=L"GT-Tool显示模式恢复失败";}
     }
 }

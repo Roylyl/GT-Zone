@@ -13,6 +13,18 @@
 #include <thread>
 
 namespace gt_capture {
+// Pick the closest presented frame to each recording deadline. A late
+// present cannot cause a burst of duplicate frames to catch up.
+struct FrameClock {
+    static int64_t tick(int64_t pts,unsigned hz,unsigned rate){
+        // A higher recording rate has its own timer. Leave room for timer
+        // jitter, without pulling the next pose forward by half a GT period.
+        return (pts+(hz>rate?5000000/hz:14000))*rate/10000000;
+    }
+    static int64_t time(int64_t pts,unsigned hz,unsigned rate){
+        return hz!=rate ? tick(pts,hz,rate)*10000000/rate : pts;
+    }
+};
 // Commit a finished file without replacing another recording or a user file.
 // The encoder requires an extension even while writing a temporary file.
 class Output {
@@ -54,7 +66,13 @@ public:
 
 class Pipeline {
     using Clock=std::chrono::steady_clock;
-    unsigned fps=120;
+    unsigned fps=60,outputHz=120;
+    unsigned videoEye{};
+    int64_t lastVideoPts=-1;
+    struct Deferred {
+        Clock::time_point now{};
+        bool needed{},audio{};
+    } deferred;
     Yuv yuv;
     struct Slot {
         winrt::com_ptr<ID3D11Texture2D> texture;
@@ -302,7 +320,7 @@ class Pipeline {
         if(video){
             const auto origin=filming?start:now;
             const auto pts=std::chrono::duration_cast<std::chrono::nanoseconds>(now-origin).count()/100;
-            pending={slot,true,audio,fps,pts,origin};
+            pending={slot,true,audio,fps,FrameClock::time(pts,outputHz,fps),origin};
         }
         else post({slot});
     }
@@ -329,9 +347,9 @@ public:
         try{yuv.compile(device);}catch(...){}
         hud.prepare(device);
     }
-    void attach(Control& sink,bool both,unsigned hz,bool audio){
-        fps=std::max(1u,hz);
-        sink.defaults.store({both,audio},std::memory_order_relaxed);
+    void attach(Control& sink,bool both,unsigned hz,bool audio,unsigned height=2160,unsigned rate=60,unsigned eye=0){
+        outputHz=std::max(1u,hz);
+        sink.defaults.store(Control::Options::make(both,audio,height,rate,eye),std::memory_order_relaxed);
         if(control==&sink)return;
         control=&sink;
         std::lock_guard lock(control->guard);
@@ -373,8 +391,47 @@ public:
         control->requested=Control::none;
         control=nullptr;
     }
-    void submitted(bool presented){
-        if(missed && presented)++control->dropped;
+    bool needsTarget() const noexcept {return opening;}
+    Clock::time_point extraDeadline() const noexcept {
+        if(!filming || fps<=outputHz || !control || !control->recording() || !primed)return {};
+        const auto next=(lastVideoPts*fps+5000000)/10000000+1;
+        return start+std::chrono::nanoseconds(next*1000000000LL/fps);
+    }
+    template<class Paint>
+    void extraFrame(Paint&& paint){
+        if(extraDeadline()==Clock::time_point{})return;
+        const auto now=Clock::now();
+        const auto pts=std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count()/100;
+        if(FrameClock::time(pts,outputHz,fps)<=lastVideoPts)return;
+        deferred={now,true,control->recordOptions.load().audio};
+        submitted(true,paint);
+    }
+    ID3D11RenderTargetView* sceneTarget(ID3D11Device* device){
+        return yuv.sceneTarget(device,videoWidth,videoHeight);
+    }
+    template<class Paint>
+    void submitted(bool presented,Paint&& paint){
+        if(deferred.needed){
+            auto request=deferred;
+            deferred={};
+            if(presented){
+                try{
+                    winrt::com_ptr<ID3D11Device> device;
+                    context->GetDevice(device.put());
+                    auto target=paint(videoWidth,videoHeight,videoEye);
+                    if(!target)winrt::throw_hresult(E_INVALIDARG);
+                    queueFrame(device.get(),context.get(),target,videoWidth,videoHeight,
+                               request.now,true,request.audio);
+                }catch(...){
+                    control->lastError=winrt::to_hresult();
+                    control->cancelAudio=true;
+                    control->mode=Control::closing;
+                }
+            }
+        }
+        // When rates differ, count missing recording ticks only once the
+        // next frame arrives. A second display frame can still fill this tick.
+        if(missed && presented && fps==outputHz)++control->dropped;
         missed=false;
         if(!pending.slot)return;
         if(presented){
@@ -388,12 +445,20 @@ public:
                 videoWidth=pending.slot->w;videoHeight=pending.slot->h;
                 filming=true;
             }
+            if(fps!=outputHz && lastVideoPts>=0){
+                const auto gap=((pending.pts-lastVideoPts)*fps+5000000)/10000000;
+                if(gap>1)control->dropped+=unsigned(gap-1);
+            }
+            lastVideoPts=pending.pts;
             post(pending);
         }else {
             pending.slot->sample=nullptr;
             pending.slot->busy=false;
         }
         pending={};
+    }
+    void submitted(bool presented){
+        submitted(presented,[](unsigned,unsigned,unsigned)->ID3D11RenderTargetView*{return nullptr;});
     }
     static float opacity(ULONGLONG age){
         if(age<=1000)return 1.f;
@@ -408,24 +473,37 @@ public:
         auto mode=control->mode.load();
         if(mode==Control::idle && !control->requested && !worker.joinable())return;
         const auto options=control->recordOptions.load();
-        const unsigned w=sbs && !options.full ? width/2:width,h=height;
+        const bool pair=sbs && options.eye==0;
+        const unsigned h=pair?1080u:options.height,w=pair?3840u:h*16/9;
+        const unsigned rate=pair?60u:options.fps;
         try{
-            if(opening && ((w&~1u)!=videoWidth || (h&~1u)!=videoHeight)){
+            if(opening && (w!=videoWidth || h!=videoHeight || rate!=fps)){
                 control->mode=mode=Control::closing;
             }
             if(mode==Control::closing)endVideo();
             const auto shot=control->requested.load();
             const auto now=Clock::now();
-            if(mode==Control::record && w>=2 && h>=2){
+            if(mode==Control::record){
+                if(sbs && (width!=3840 || height!=1080))winrt::throw_hresult(E_INVALIDARG);
                 if(!opening){
                     if(!worker.joinable())begin(ctx);
-                    videoWidth=w&~1u;videoHeight=h&~1u;
+                    videoWidth=w;videoHeight=h;fps=rate;lastVideoPts=-1;
+                    videoEye=sbs && options.eye==2?1:0;
                     const bool direct=yuv.prepareGpu(device,videoWidth,videoHeight);
                     post({nullptr,true,options.audio,fps,0,{},videoWidth,videoHeight,direct});
                     opening=true;
-                }else if(primed)queueFrame(device,ctx,color,videoWidth,videoHeight,now,true,options.audio);
+                }else if(primed){
+                    const auto pts=filming?std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count()/100:0;
+                    if(FrameClock::time(pts,outputHz,fps)>lastVideoPts){
+                        // Only the native back buffer must be copied before HUD/Present.
+                        // Other sizes get a separate pass after a successful Present.
+                        if((!sbs || pair) && w==unsigned(width) && h==unsigned(height))
+                            queueFrame(device,ctx,color,w,h,now,true,options.audio);
+                        else deferred={now,true,options.audio};
+                    }
+                }
             }
-            if(shot)queueFrame(device,ctx,color,sbs && shot==Control::single?width/2:width,h,now,false);
+            if(shot)queueFrame(device,ctx,color,sbs && shot==Control::single?width/2:width,height,now,false);
             if(snapshot.texture && !snapshot.busy)snapshot.texture=nullptr;
             if(mode==Control::idle && !shot && (allocated || videoWidth)){
                 // Return staging memory once encoding drains, even if GT
@@ -443,6 +521,7 @@ public:
                          mode==Control::record && !preparing?control->elapsedSeconds():-1,preparing?1.f:alpha,text.c_str());
             }
         }catch(...){
+            deferred={};
             control->requested=Control::none;
             control->lastError=winrt::to_hresult();
             control->cancelAudio=true;

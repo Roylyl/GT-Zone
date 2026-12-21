@@ -62,7 +62,7 @@ public:
         pipe_.attach(open());
         if (!pipe_ && GetLastError() == ERROR_PIPE_BUSY && WaitNamedPipeW(path, (std::min)(budget_,1000UL)))
             pipe_.attach(open());
-        if (!pipe_) pipeError(L"无法连接Cherry虚拟显示驱动，请确认virtual-display-rs 0.4已运行", GetLastError());
+        if (!pipe_) pipeError(L"无法连接Cherry虚拟显示驱动，请退出GT-Zone后重新运行安装程序", GetLastError());
     }
     DWORD hostId() const noexcept {
         ULONG pid=0, session=0;

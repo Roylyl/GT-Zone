@@ -431,10 +431,23 @@ class NativePanel {
         captureRow(L"MP4",L"Ctrl+Alt+S",record);
         auto progress=text(L"");progress.Foreground(accent());row(L"录制状态",progress);
         title(L"画面与声音");
-        auto full=toggle(L"Full-SBS录制",Console::fullSbsCaptureId,app.cfg.sbs && app.cfg.fullSbsCapture,app.canSwitchCapture());
+        if(app.cfg.sbs){
+            auto eye=combo(recordingEyes,app.cfg.recordingEye,[this](int i){
+                app.setVideoChoice(Console::recordingEyeId,i);
+            },app.canSwitchCapture());
+            row(L"录屏画面",eye);
+            updates.emplace_back([this,eye]{eye.IsEnabled(app.canSwitchCapture());});
+        }
+        auto size=combo(app.videoPair()?vector<wstring>{app.videoSizeLabel()}:recordingSizes,
+            app.videoSizeIndex(),[this](int i){app.setVideoChoice(Console::recordingSizeId,i);},app.canSetVideo());
+        auto fps=combo(app.videoPair()?vector<wstring>{recordingRates[0]}:recordingRates,
+            app.videoRateIndex(),[this](int i){app.setVideoChoice(Console::recordingRateId,i);},app.canSetVideo());
+        row(L"录屏分辨率",size);
+        row(L"录屏帧率",fps);
         auto sound=toggle(L"录制系统声音",Console::recordAudioId,app.cfg.recordAudio,app.canSwitchAudio());
-        row(L"保存画面",text(app.captureViewLabel()));
-        row(L"录屏帧率",text(L"跟随GT输出"));
+        auto view=combo(app.cfg.sbs?screenshotViews:vector<wstring>{app.captureViewLabel()},
+            app.cfg.sbs && app.cfg.fullSbsCapture,[this](int i){app.setScreenshotView(i);},app.canSwitchCapture());
+        row(L"截屏画面",view);
         title(L"保存位置");
         row(L"Windows桌面",button(L"打开桌面",Console::picturesId));
         auto last=text(L"");last.MaxWidth(390);last.IsTextSelectionEnabled(true);
@@ -442,11 +455,13 @@ class NativePanel {
         auto error=text(L"",13);error.Margin({14,3,14,0});
         error.Foreground(brush(dark()?0xff998c:0xc42b1c));add(error);
         // Shortcuts and asynchronous file completion also change this page.
-        updates.emplace_back([this,shot,record,full,sound,progress,last,error]{
+        updates.emplace_back([this,shot,record,size,fps,sound,view,progress,last,error]{
             const auto state=app.capturePanelState();
             shot.IsEnabled(state.canShoot);
             record.IsEnabled(state.canRecord);
-            full.IsEnabled(app.canSwitchCapture());
+            size.IsEnabled(app.canSetVideo());
+            fps.IsEnabled(app.canSetVideo());
+            view.IsEnabled(app.canSwitchCapture());
             sound.IsEnabled(app.canSwitchAudio());
             auto name=winrt::hstring(i18n::tr(state.recordText));
             if(winrt::unbox_value<winrt::hstring>(record.Content())!=name)record.Content(winrt::box_value(name));
@@ -470,12 +485,16 @@ class NativePanel {
         row(L"停止后清理驱动内存",combo(cleanupLabels,app.cfg.driverCleanup,[this](int n){
             app.cfg.driverCleanup=n;app.persist(true);
         },!app.running));
-        auto hint=text(L"仅在Cherry没有虚拟屏时重启驱动，需要安装版。",12);
-        hint.Margin({14,2,14,0});hint.Opacity(.78);add(hint);
+        auto actions=strip();
+        actions.Children().Append(button(L"检查驱动",checkDriverId,false,!app.driver.checking()));
+        actions.Children().Append(button(L"重装驱动",repairDriverId,false,
+                                  !app.running && !app.stopping && app.driver.repairable()));
+        row(app.driver.label(),actions);
+        if(!app.driverNote.empty())add(text(app.driverNote,13));
     }
     void about(){
         title(L"关于GT-Zone");
-        row(L"版本",text(L"1.2.0"));row(L"运行架构",text(L"x64    ·    WinUI 3"));
+        row(L"版本",text(L"2.0.0"));row(L"运行架构",text(L"x64    ·    WinUI 3"));
         row(L"软件许可",button(L"MITNC-1.0",licenseId));row(L"项目主页",button(L"Roylyl/GT-Zone",homeId));
         title(L"软件更新");
         toggle(L"自动检查更新",autoUpdateId,app.autoUpdates);
@@ -545,7 +564,7 @@ class NativePanel {
         if(lastPage!=app.page)scroll.ChangeView(nullptr,winrt::box_value(0.).as<winrt::Windows::Foundation::IReference<double>>(),nullptr,true);
         lastPage=app.page;
         start.Content(label(app.running?L"停止虚拟屏":L"启动空间桌面"));
-        start.IsEnabled(!app.stopping && (app.running || (app.hasGT && !app.modeIssue() && app.sample.liveGT() &&
+        start.IsEnabled(!app.stopping && !app.driver.repairing() && (app.running || (app.hasGT && !app.modeIssue() && app.sample.liveGT() &&
             app.sample.calibration.step==CalStep::Idle)));
         center.Content(label(L"重新居中"));
         building=false;dirty=false;
@@ -614,6 +633,10 @@ public:
             dark(),int(i18n::detail::active.load()),app.waiting,app.dest.screens.size(),app.canRecover(),
             app.update.status().busy,app.update.status().available,GetTickCount64()<app.exportedUntil,
             app.layoutDraft.size(),app.gtNote,app.modeIssue()!=nullptr);
+        key+=app.driver.checking()?L"/checking":L"/idle";
+        if(app.page==5)key+=app.driver.label()+app.driverNote;
+        if(app.cfg.sbs)key+=L"/sbs";
+        if(app.page==4 && app.cfg.sbs)key+=std::to_wstring(app.cfg.recordingEye);
         if(dirty || signature!=key){signature=key;rebuild();}
         for(auto& update:updates)update();
         auto note=!app.message.empty()?app.message:app.running?app.diag.note:L"";

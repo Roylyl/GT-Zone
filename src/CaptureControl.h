@@ -18,7 +18,17 @@ class Control {
     friend class Pipeline;
     enum Mode {idle,record,closing};
     enum Shot {none,single,pair};
-    struct Options {bool full,audio;};
+    // One atomic snapshot per hotkey. The screenshot preference is independent
+    // of SBS video. Video eye 0 is the pair, 1 is left and 2 is right.
+    struct Options {
+        bool full{},audio{true};
+        unsigned short height{2160},fps{60},eye{};
+        static Options make(bool both,bool sound,unsigned h,unsigned rate,unsigned eye=0){
+            return {both,sound,static_cast<unsigned short>(h==1080 || h==1440?h:2160),
+                    static_cast<unsigned short>(rate==90 || rate==120?rate:60),
+                    static_cast<unsigned short>(eye<=2?eye:0)};
+        }
+    };
     std::atomic<Mode> mode{idle};
     std::atomic<Shot> requested{none};
     std::atomic<Options> defaults{},recordOptions{};
@@ -67,9 +77,9 @@ public:
     }
     bool toggle(){
         auto opt=defaults.load();
-        return toggle(opt.full,opt.audio);
+        return toggle(opt.full,opt.audio,opt.height,opt.fps,opt.eye);
     }
-    bool toggle(bool both,bool audio){
+    bool toggle(bool both,bool audio,unsigned height=2160,unsigned fps=60,unsigned eye=0){
         std::lock_guard lock(guard);
         if(!online)return false;
         Mode old=record;
@@ -79,8 +89,8 @@ public:
         }
         if(old!=idle)return false;
         // A hotkey may arrive while the renderer is waiting for vblank
-        // with the previous settings. Freeze both options at the UI action.
-        recordOptions.store({both,audio});
+        // with the previous settings. Freeze this format until the file closes.
+        recordOptions.store(Options::make(both,audio,height,fps,eye));
         lastError=S_OK;
         soundError=S_OK;dropped=0;cancelAudio=false;
         started=0;requestedAt=GetTickCount64();

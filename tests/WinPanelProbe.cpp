@@ -49,6 +49,12 @@ static bool checkPreferences(Console& app){
     constexpr int savedCurves[]={0,55,113,180};
     app.persist(false);
     ok &= app.cfg.recordAudio;
+    ok &= app.videoHeight()==2160 && app.videoFps()==60 && app.canSetVideo() && !app.cfg.recordingEye;
+    app.setVideoChoice(Console::recordingEyeId,1);
+    ok &= !app.cfg.recordingEye;
+    app.setVideoChoice(Console::recordingSizeId,1);
+    app.setVideoChoice(Console::recordingRateId,1);
+    ok &= app.videoHeight()==1440 && app.videoFps()==90;
     app.click({Console::recordAudioId,{},{},false});
     ok &= !app.cfg.recordAudio;
     app.cfg.number=4;
@@ -74,7 +80,13 @@ static bool checkPreferences(Console& app){
     app.hasGT=true;app.gtRect={-659,-1080,3181,0};
     ok &= app.modeIssue()!=nullptr;
     app.selectMode(true);
-    app.click({Console::fullSbsCaptureId,{},{},false});
+    app.setVideoChoice(Console::recordingSizeId,0);
+    app.setVideoChoice(Console::recordingRateId,2);
+    ok &= !app.canSetVideo() && app.videoHeight()==1080 && app.videoFps()==60;
+    ok &= app.videoSizeLabel()==L"Full-SBS · 3840×1080";
+    app.setVideoChoice(Console::recordingEyeId,2);
+    ok &= app.canSetVideo() && app.videoHeight()==1440 && app.videoFps()==90 && !app.cfg.fullSbsCapture;
+    app.setScreenshotView(1);
     ok &= app.cfg.fullSbsCapture;
     ok &= !app.modeIssue() && !app.modeHint();
     ok &= ratesMatch(true);
@@ -124,9 +136,13 @@ static bool checkPreferences(Console& app){
     ok &= !app.cfg.fastCursor && !app.tracking.responsive && !app.tracking.guardBias;
     ok &= app.cfg.count()==4 && !app.cfg.prioritizeGT && app.cfg.sbs && app.cfg.ipdMm==67;
     ok &= !app.cfg.recordAudio && app.cfg.fullSbsCapture && app.captureViewLabel()==wstring(L"双眼 · 3840×1080");
+    ok &= app.cfg.recordingEye==2 && app.videoHeight()==1440 && app.videoFps()==90;
+    app.setVideoChoice(Console::recordingEyeId,0);
+    ok &= app.videoHeight()==1080 && app.videoFps()==60 && app.cfg.fullSbsCapture;
     ok &= ratesMatch(true);
     app.selectMode(false);
     ok &= app.cfg.fullSbsCapture && !app.canSwitchCapture() && app.captureViewLabel()==wstring(L"当前视角");
+    ok &= app.videoHeight()==1440 && app.videoFps()==90;
     ok &= ratesMatch(false);
     app.cfg=Settings{};
     app.persist(false);
@@ -139,9 +155,54 @@ static bool checkPreferences(Console& app){
         app.persist(false);
         ok &= app.cfg.driverCleanup==mode;
     }
+    WritePrivateProfileStringW(L"GT-Zone",L"recordingHeight",L"1200",path);
+    WritePrivateProfileStringW(L"GT-Zone",L"recordingEye",L"3",path);
+    WritePrivateProfileStringW(L"GT-Zone",L"recordingFps",L"144",path);
+    app.persist(false);
+    ok &= app.videoHeight()==2160 && app.videoFps()==60 && !app.cfg.recordingEye;
     app.ini.clear();app.cfg=previous;app.tracking=previousTracking;
     DeleteFileW(path);
     return ok;
+}
+
+// Export the real WinUI views, with no user settings, personal paths or
+// session history. Expand only the off-screen window to fit long pages.
+static void handoffScreens(Console& app,ctl::NavigationView const& nav,UINT dpi){
+    i18n::set(i18n::Language(1));
+    theme::apply(Appearance::Light);
+    app.refreshTopology();
+    CreateDirectoryW(L"obj\\panel-log",nullptr);
+    app.journal.start(L"obj\\panel-log");
+    auto resize=[&](int h){
+        SetWindowPos(app.main,nullptr,0,0,MulDiv(W,dpi,96),MulDiv(h,dpi,96),
+                     SWP_NOMOVE|SWP_NOACTIVATE|SWP_NOZORDER);
+        resizeNative();
+        pumpFor(90);
+    };
+    for(int page=0;page<int(std::size(consolePages));++page){
+        app.click({page+1,{},{},false});
+        app.cfg.number=page==1?4:1;
+        auto count=(page==2||page==4)?3:(page==0||page==3||page==5)?2:1;
+        for(int sub=0;sub<count;sub++){
+            app.trackingPage=page==2?sub:0;
+            app.diagPage=page==3?sub:0;
+            app.cfg.sbs=(page==0||page==4)&&sub;
+            app.cfg.fullSbsCapture=page==4 && sub==1;
+            app.cfg.recordingEye=page==4 && sub==2?2:0;
+            const bool dark=page==5 && sub;
+            app.appearance=dark?Appearance::Dark:Appearance::System;
+            theme::apply(dark?Appearance::Dark:Appearance::Light);
+            while(app.driver.checking()){app.pollDriver();pumpFor(15);}
+            native->tick();resize(H);
+            auto scroll=nav.Content().as<ctl::Grid>().Children().GetAt(1).as<ctl::ScrollViewer>();
+            if(scroll.ScrollableHeight()>0)resize(H+int(ceil(scroll.ScrollableHeight()))+8);
+            scroll.ChangeView(nullptr,winrt::box_value(0.).as<winrt::Windows::Foundation::IReference<double>>(),nullptr,true);
+            pumpFor(350);
+            if(scroll.ScrollableHeight()>1)throw winrt::hresult_error(E_BOUNDS);
+            snapshot(island->root,page,sub,1);
+        }
+    }
+    puts("PASS WinUI handoff: all eight pages, tabs, SBS and dark settings");
 }
 
 int main(int argc,char** argv){
@@ -167,7 +228,8 @@ int main(int argc,char** argv){
         pumpFor(250);
         auto nav=island->root.Children().GetAt(0).as<ctl::NavigationView>();
         if(!nav.IsLoaded() || nav.MenuItems().Size()!=8 || nav.ActualWidth()<400)return 3;
-        for(int l=1;l<=3;l++){
+        if(argc==2 && std::string_view(argv[1])=="--handoff")handoffScreens(app,nav,dpi);
+        else for(int l=1;l<=3;l++){
             i18n::set(i18n::Language(l));theme::apply(l==2?Appearance::Dark:Appearance::Light);
             for(int page=0;page<int(std::size(consolePages));page++){
                 app.click({page+1,{},{},false});
@@ -282,39 +344,90 @@ int main(int argc,char** argv){
                         auto captureButton=[&](unsigned index){
                             return control(index).as<ctl::StackPanel>().Children().GetAt(1).as<ctl::Button>();
                         };
-                        auto view=[&]{return control(7).as<ctl::TextBlock>().Text();};
+                        auto eye=[&]{return control(5).as<ctl::ComboBox>();};
+                        auto resolution=[&]{return control(5+app.cfg.sbs).as<ctl::ComboBox>();};
+                        auto fps=[&]{return control(6+app.cfg.sbs).as<ctl::ComboBox>();};
+                        auto sound=[&]{return toggleAt(7+app.cfg.sbs);};
+                        auto view=[&]{return control(8+app.cfg.sbs).as<ctl::ComboBox>();};
+                        auto selected=[](ctl::ComboBox const& box){return winrt::unbox_value<winrt::hstring>(box.SelectedItem());};
                         if(captureButton(1).IsEnabled() || captureButton(2).IsEnabled() ||
-                           toggleAt(5).IsEnabled() || toggleAt(5).IsOn() || !control(10).as<ctl::Button>().IsEnabled())return 38;
-                        if(!toggleAt(6).IsOn() || !toggleAt(6).IsEnabled() ||
-                           control(8).as<ctl::TextBlock>().Text()!=winrt::hstring(i18n::tr(L"跟随GT输出")))return 43;
-                        toggleAt(6).IsOn(false);native->tick();
-                        if(app.cfg.recordAudio || toggleAt(6).IsOn())return 44;
+                           view().IsEnabled() || !control(10).as<ctl::Button>().IsEnabled())return 38;
+                        if(!sound().IsOn() || !sound().IsEnabled() ||
+                           resolution().Items().Size()!=3 || resolution().SelectedIndex()!=2 ||
+                           fps().Items().Size()!=3 || fps().SelectedIndex()!=0)return 43;
+                        sound().IsOn(false);native->tick();
+                        if(app.cfg.recordAudio || sound().IsOn())return 44;
+                        app.running=true;app.diag.live=true;native->tick();
+                        auto checkMono=[&]{
+                            for(int i:{2,0,1})for(int j:{0,2,1}){
+                                if(!resolution().IsEnabled() || !fps().IsEnabled())return false;
+                                resolution().SelectedIndex(i);fps().SelectedIndex(j);native->tick();
+                                if(app.videoHeight()!=unsigned(presets[i][1]) || app.videoFps()!=refreshRates[j] ||
+                                   resolution().SelectedIndex()!=i || fps().SelectedIndex()!=j)return false;
+                            }
+                            return true;
+                        };
+                        if(!checkMono())return 69;
+                        {
+                            gt_capture::Pipeline flat;
+                            flat.attach(app.session.capture,false,120,true);
+                            app.captureAction(Console::recordId);native->tick();
+                            if(!app.session.capture.preparing() || resolution().IsEnabled() || fps().IsEnabled())return 71;
+                            app.setVideoChoice(Console::recordingSizeId,0);
+                            app.setVideoChoice(Console::recordingRateId,2);
+                            if(app.videoHeight()!=1440 || app.videoFps()!=90)return 72;
+                            flat.stop();native->tick();
+                        }
+                        app.diag.live=false;
                         app.cfg.sbs=true;app.running=true;native->tick();
-                        if(captureButton(1).IsEnabled() || captureButton(2).IsEnabled() || !toggleAt(5).IsEnabled() ||
-                           view()!=winrt::hstring(i18n::tr(L"左眼 · 1920×1080")))return 39;
+                        if(captureButton(1).IsEnabled() || captureButton(2).IsEnabled() || !view().IsEnabled() ||
+                           selected(view())!=winrt::hstring(i18n::tr(L"左眼 · 1920×1080")))return 39;
+                        if(!eye().IsEnabled() || eye().Items().Size()!=3 || eye().SelectedIndex()!=0 ||
+                           resolution().IsEnabled() || fps().IsEnabled() || resolution().Items().Size()!=1 ||
+                           fps().Items().Size()!=1 || selected(resolution())!=L"Full-SBS · 3840×1080" ||
+                           selected(fps())!=L"60fps")return 73;
                         app.diag.live=true;native->tick();
                         if(captureButton(1).IsEnabled() || captureButton(2).IsEnabled())return 55;
                         gt_capture::Pipeline recording;
                         recording.attach(app.session.capture,false,60,true);
                         native->tick();
                         if(!captureButton(1).IsEnabled() || !captureButton(2).IsEnabled())return 40;
-                        if(!toggleAt(6).IsEnabled() || toggleAt(6).IsOn())return 45;
-                        toggleAt(6).IsOn(true);native->tick();
+                        if(!sound().IsEnabled() || sound().IsOn())return 45;
+                        sound().IsOn(true);native->tick();
                         if(!app.cfg.recordAudio || app.cfg.fullSbsCapture)return 46;
-                        toggleAt(5).IsOn(true);native->tick();
-                        if(!app.cfg.fullSbsCapture || !toggleAt(6).IsOn() ||
-                           view()!=winrt::hstring(i18n::tr(L"双眼 · 3840×1080")))return 41;
+                        for(int side:{1,2}){
+                            eye().SelectedIndex(side);native->tick();
+                            if(app.cfg.recordingEye!=unsigned(side) || eye().SelectedIndex()!=side ||
+                               selected(eye())!=winrt::hstring(i18n::tr(recordingEyes[side])) ||
+                               app.cfg.fullSbsCapture || !checkMono())return 75;
+                        }
+                        view().SelectedIndex(1);native->tick();
+                        if(!app.cfg.fullSbsCapture || !sound().IsOn() || app.cfg.recordingEye!=2 ||
+                           selected(view())!=winrt::hstring(i18n::tr(L"双眼 · 3840×1080")))return 41;
                         app.captureAction(Console::recordId);native->tick();
-                        if(!app.session.capture.preparing() || toggleAt(5).IsEnabled() ||
-                           toggleAt(6).IsEnabled() || !captureButton(2).IsEnabled())return 56;
+                        if(!app.session.capture.preparing() || view().IsEnabled() || eye().IsEnabled() ||
+                           resolution().IsEnabled() || fps().IsEnabled() ||
+                           sound().IsEnabled() || !captureButton(2).IsEnabled())return 56;
+                        app.setVideoChoice(Console::recordingEyeId,0);
+                        if(app.cfg.recordingEye!=2)return 76;
                         recording.pause();native->tick();
                         if(captureButton(1).IsEnabled() || captureButton(2).IsEnabled())return 57;
                         app.stopping=true;native->tick();
-                        if(captureButton(1).IsEnabled() || captureButton(2).IsEnabled() || toggleAt(5).IsEnabled())return 42;
+                        if(captureButton(1).IsEnabled() || captureButton(2).IsEnabled() || view().IsEnabled())return 42;
+                        recording.stop();
+                        app.cfg.recordingEye=0;
                         app.diag.live=app.stopping=app.running=app.cfg.sbs=app.cfg.fullSbsCapture=false;
                         native->tick();
+                        if(resolution().SelectedIndex()!=1 || fps().SelectedIndex()!=1)return 74;
+                        resolution().SelectedIndex(2);fps().SelectedIndex(0);native->tick();
                     }
                     if(page==5){
+                        while(app.driver.checking()){app.pollDriver();pumpFor(15);}
+                        native->tick();pumpFor(60);
+                        auto driverActions=stack.Children().GetAt(9).as<ctl::Border>().Child().as<ctl::Grid>()
+                            .Children().GetAt(1).as<ctl::StackPanel>().Children();
+                        if(driverActions.Size()!=2 || !driverActions.GetAt(0).as<ctl::Button>().IsEnabled() ||
+                           driverActions.GetAt(1).as<ctl::Button>().IsEnabled()!=app.driver.repairable())return 68;
                         auto priority=toggleAt(3);
                         if(!priority.IsOn())return 10;
                         priority.IsOn(false);
@@ -362,7 +475,7 @@ int main(int argc,char** argv){
                     }
                 }
             }
-            printf("PASS WinUI language %d: eight pages, 2D/SBS, IPD, capture gating, audio switch, independent cursor, dynamic stabilization, bias guard and diagnostics\n",l);
+            printf("PASS WinUI language %d: eight pages, 9 presets for 2D/left/right, fixed Full-SBS, capture gating, IPD, audio, cursor, stabilization and diagnostics\n",l);
         }
     }catch(winrt::hresult_error const& ex){
         printf("WinUI page %d.%d 0x%08X %ls\n",app.page,app.trackingPage,unsigned(ex.code().value),ex.message().c_str());

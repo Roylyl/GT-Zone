@@ -28,6 +28,10 @@ if ($Target -eq 'cleanup') {
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     & .\obj\DriverCleanupProbe.exe
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    cl.exe @flags tests\GTToolSetupProbe.cpp /Fe:obj\GTToolSetupProbe.exe /link @libs
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    & .\obj\GTToolSetupProbe.exe
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
     return
 }
 if ($Target -eq 'preferences') {
@@ -40,8 +44,8 @@ if ($Target -eq 'preferences') {
     return
 }
 if ($Target -eq 'capture') {
-    foreach ($probe in 'LoopbackProbe','CaptureHudProbe','MediaWriterProbe','CaptureProbe') {
-        $extra = if ($probe -in 'MediaWriterProbe','CaptureProbe') { $media } else { 'dxgi.lib','d3d11.lib' }
+    foreach ($probe in 'LoopbackProbe','CaptureHudProbe','MediaWriterProbe','CaptureProbe','CaptureViewProbe') {
+        $extra = if ($probe -in 'MediaWriterProbe','CaptureProbe','CaptureViewProbe') { $media } else { 'dxgi.lib','d3d11.lib' }
         cl.exe @flags "tests\$probe.cpp" "/Fe:obj\$probe.exe" /link @libs @extra
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         & ".\obj\$probe.exe"
@@ -50,7 +54,7 @@ if ($Target -eq 'capture') {
     return
 }
 if ($Target -eq 'motion') {
-    cl.exe @flags /DGT_ZONE_MOTION /DGT_ZONE_ACCEPTANCE src\Renderer.cpp src\Displays.cpp src\Imu.cpp tests\MotionProbe.cpp /Fe:obj\MotionProbe.exe /link @libs @media
+    cl.exe @flags /DGT_ZONE_MOTION /DGT_ZONE_ACCEPTANCE src\Renderer.cpp src\Displays.cpp tests\MotionProbe.cpp /Fe:obj\MotionProbe.exe /link @libs @media
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     return
 }

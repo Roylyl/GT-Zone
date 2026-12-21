@@ -1,15 +1,16 @@
-// On-demand, single-purpose service installed in a protected, fixed path.
-// The service does not accept paths, command lines, device IDs or control
-// messages. SCM arguments can only narrow an independently verified target.
+// Installed in a protected, fixed path. SCM callers can submit validated
+// modes or an idle cleanup policy, never a file path, device ID or executable.
 #include "CherryIdle.h"
+#include "GTToolSetup.h"
 #include <shlobj.h>
 #include <sddl.h>
 #include <cwchar>
 #include <vector>
+#include <tlhelp32.h>
 
 namespace {
 using namespace driver_cleanup;
-constexpr wchar_t displayName[]=L"GT-Zone Cherry Cleanup";
+constexpr wchar_t displayName[]=L"GT-Zone GT-Tool";
 SERVICE_STATUS_HANDLE statusHandle{};
 
 std::wstring serviceCommand() {
@@ -97,6 +98,53 @@ DWORD restart(const std::wstring& instance) {
     return GetExitCodeProcess(child.get(),&code)?code:GetLastError();
 }
 
+// UMDF runs in session zero. Match the actual loaded driver, never the
+// largest WUDFHost process or a PID supplied by the caller.
+Sample displayHost(){
+    wchar_t dir[MAX_PATH]{};
+    if(!GetSystemDirectoryW(dir,MAX_PATH))return {};
+    const std::wstring module=std::wstring(dir)+LR"(\drivers\UMDF\mm.dll)";
+    winrt::file_handle processes(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0));
+    PROCESSENTRY32W entry{sizeof(entry)};
+    Sample result{};
+    if(!processes || !Process32FirstW(processes.get(),&entry))return {};
+    do{
+        if(_wcsicmp(entry.szExeFile,L"WUDFHost.exe"))continue;
+        auto sample=driver_memory::read(entry.th32ProcessID);
+        if(!sample)continue;
+        winrt::file_handle modules(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE,sample.pid));
+        MODULEENTRY32W mod{sizeof(mod)};
+        if(!modules || !Module32FirstW(modules.get(),&mod))continue;
+        do{
+            if(_wcsicmp(mod.szExePath,module.c_str()))continue;
+            if(result)return {};
+            result=sample;
+        }while(Module32NextW(modules.get(),&mod));
+    }while(Process32NextW(processes.get(),&entry));
+    return result;
+}
+
+DWORD serviceAction(DWORD count,LPWSTR* args){
+    if(count<2 || !args || !args[1])return ERROR_INVALID_PARAMETER;
+    gt_setup::Adapter device;
+    gt_setup::Owner owner{};
+    if(device.find()!=gt_setup::ready || !gt_setup::owned(device,owner))return ERROR_NOT_FOUND;
+    if(!device.idle())return ERROR_BUSY;
+    if(!wcscmp(args[1],L"modes"))return gt_modes::configure(count,args);
+    if(count==2 && !wcscmp(args[1],L"restore"))return gt_modes::restore();
+    if(count!=2 || (wcscmp(args[1],L"auto") && wcscmp(args[1],L"always")))return ERROR_INVALID_PARAMETER;
+    const bool automatic=!wcscmp(args[1],L"auto");
+    auto first=displayHost();
+    if(automatic && (!first || first.commit<threshold))return ERROR_SUCCESS;
+    Sleep(300);
+    gt_setup::Adapter check;
+    if(check.find()!=gt_setup::ready || !check.matches(owner) || !check.idle())return ERROR_BUSY;
+    if(automatic){
+        auto now=displayHost();
+        if(!sameHost(first,now) || now.commit<threshold)return ERROR_RETRY;
+    }
+    return restart(check.id);
+}
 void WINAPI control(DWORD) {}
 void WINAPI run(DWORD count,LPWSTR* args) {
     statusHandle=RegisterServiceCtrlHandlerW(serviceName,control);
@@ -105,13 +153,7 @@ void WINAPI run(DWORD count,LPWSTR* args) {
     if(!SetServiceStatus(statusHandle,&status))return;
     DWORD result=ERROR_INVALID_PARAMETER;
     try {
-        Sample expected{};
-        int mode{};
-        if(request(count,args,expected,mode)){
-            winrt::init_apartment();
-            result=cleanupIdle(mode,expected,cherry_device::idleInstance,idleHost,[]{Sleep(300);},restart);
-            winrt::uninit_apartment();
-        }
+        result=serviceAction(count,args);
     } catch(...) { result=ERROR_GEN_FAILURE; }
     status.dwCurrentState=SERVICE_STOPPED;
     status.dwWin32ExitCode=result;
@@ -124,7 +166,13 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR cmd,int){
     try {
         if(!wcscmp(cmd,L"--install"))return configure(true);
         if(!wcscmp(cmd,L"--uninstall"))return configure(false);
-        if(wcscmp(cmd,L"--service"))return ERROR_INVALID_PARAMETER;
+        if(wcscmp(cmd,L"--service")){
+            if(serviceCommand().empty() || !IsUserAnAdmin())return ERROR_ACCESS_DENIED;
+            if(!wcscmp(cmd,L"--repair-driver")){
+                if(auto error=configure(true))return error;
+            }
+            return gt_setup::dispatch(cmd);
+        }
         SERVICE_TABLE_ENTRYW table[]={{const_cast<LPWSTR>(driver_cleanup::serviceName),run},{nullptr,nullptr}};
         return StartServiceCtrlDispatcherW(table)?0:GetLastError();
     } catch(...) {return ERROR_GEN_FAILURE;}

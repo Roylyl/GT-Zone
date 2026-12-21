@@ -19,6 +19,7 @@
 #include "Tray.h"
 #include "Donation.h"
 #include "UpdateCheck.h"
+#include "DriverControl.h"
 #ifdef GT_ZONE_WINUI
 #include "WinUIHost.h"
 #include <shcore.h>
@@ -39,9 +40,14 @@ constexpr UINT refresh=11,showConsole=WM_APP+25,exitConsole=WM_APP+26;
 constexpr int axisId=21,exportId=22,centerId=23,startId=24,outId=26,twoId=27,
     logId=28,fovId=29,flipId=31,resId=40,sideId=41,wideId=42,highId=43,yawId=44,pitchId=45,widthId=46,distId=47,refreshId=48;
 constexpr int ipdId=94,modeId=95,curveId=97,widthSliderId=98,distSliderId=99,maxCurve=180;
+constexpr int checkDriverId=807,repairDriverId=808;
 constexpr int minPlaneCm=20,maxPlaneCm=5000;
 constexpr double planeStep=.5;
 constexpr unsigned refreshRates[]={60,90,120};
+const vector<wstring> recordingSizes={L"1080p · 1920×1080",L"2K · 2560×1440",L"4K · 3840×2160"};
+const vector<wstring> recordingRates={L"60fps",L"90fps",L"120fps"};
+const vector<wstring> recordingEyes={L"双眼",L"左眼",L"右眼"};
+const vector<wstring> screenshotViews={L"左眼 · 1920×1080",L"双眼 · 3840×1080"};
 const vector<wstring> outputLabels={L"GT全屏",L"GT全屏及实屏预览"};
 const vector<wstring> cleanupLabels={L"关闭",L"智能（256MiB）",L"每次停止后"};
 const vector<wstring> closeLabels={L"每次询问",L"最小化",L"完全退出"};
@@ -78,6 +84,7 @@ struct Console {
     TrackingOptions tracking{.responsive=true,.guardBias=true};
     int trackingPage{},diagPage{};
     static constexpr int fullSbsCaptureId=805,recordAudioId=806;
+    static constexpr int recordingSizeId=809,recordingRateId=810,recordingEyeId=811;
     wstring profilePath,profileKey;
     unsigned activeGeneration{};
     enum Control { Response=200, Axes, Wizard, Overview, Timing,
@@ -171,8 +178,10 @@ struct Console {
         if(!running || !diag.live || stopping)return;
         auto& capture=session.capture;
         if(id==shotId && capture.screenshot(cfg.fullSbsCapture))journal.event("capture",L"请求截屏");
-        if(id==recordId && capture.toggle(cfg.fullSbsCapture,cfg.recordAudio))
-            journal.event("capture",capture.recording()?L"准备录屏":L"结束录屏");
+        if(id==recordId && capture.toggle(cfg.sbs,cfg.recordAudio,videoHeight(),videoFps(),cfg.sbs?cfg.recordingEye:0u))
+            journal.event("capture",capture.recording()?
+                fmt(L"准备录屏 · %s · %s · %ufps",cfg.sbs?recordingEyes[cfg.recordingEye].c_str():L"2D",
+                    videoSizeLabel().c_str(),videoFps()):wstring(L"结束录屏"));
         invalidate();
     }
     WindowRouter router;
@@ -183,6 +192,16 @@ struct Console {
     DonationCode codes[3],expanded[3];
     int zoom=-1;
     UpdateCheck update;
+    DriverControl driver;
+    wstring driverNote;
+    void pollDriver(){
+        DWORD code{};
+        bool repaired{};
+        if(!driver.poll(code,repaired))return;
+        if(repaired)driverNote=DriverControl::resultText(code);
+        journal.event("driver",fmt(L"%s · %s · %lu",repaired?L"repair":L"check",driver.label().c_str(),code));
+        invalidate();
+    }
     bool autoUpdates=true;
     gt_updates::Schedule updateSchedule;
     CloseAction closeAction=CloseAction::Ask;
@@ -245,7 +264,7 @@ struct Console {
                (INT_PTR)ShellExecuteW(main,L"open",(wstring(system)+L"\\notepad.exe").c_str(),
                    (L"\""+file+L"\"").c_str(),nullptr,SW_SHOWNORMAL)>32)return;
         }
-        openLink(L"https://github.com/Roylyl/GT-Zone/blob/V1.2.0/LICENSE");
+        openLink(L"https://github.com/Roylyl/GT-Zone/blob/V2.0.0/LICENSE");
     }
     void refreshTopology(){
         topology::Snapshot s;
@@ -321,6 +340,13 @@ struct Console {
         cfg.sbs=field(L"sbs",cfg.sbs,0,1)!=0;
         cfg.fullSbsCapture=field(L"fullSbsCapture",cfg.fullSbsCapture,0,1)!=0;
         cfg.recordAudio=field(L"recordAudio",cfg.recordAudio,0,1)!=0;
+        // Mono settings are shared by 2D and either eye. Full-SBS never overwrites them.
+        auto eye=field(L"recordingEye",cfg.recordingEye,0,1000);
+        cfg.recordingEye=eye<=2?eye:0;
+        auto height=field(L"recordingHeight",cfg.recordingHeight,0,8192);
+        auto fps=field(L"recordingFps",cfg.recordingFps,0,1000);
+        cfg.recordingHeight=(height==1080 || height==1440)?height:2160;
+        cfg.recordingFps=(fps==90 || fps==120)?fps:60;
         cfg.ipdMm=field(L"ipdMm",cfg.ipdMm,stereo::minIpdMm,stereo::maxIpdMm);
         closeAction=CloseAction(field(L"closeAction",int(closeAction),0,2));
         appearance=Appearance(field(L"appearance",int(appearance),0,2));
@@ -636,6 +662,7 @@ struct Console {
     }
     void launch() {
         if(running){stop();return;}
+        if(driver.repairing())return;
         session.imu.calibrate(CalAction::Cancel);
         refreshTopology();
         if(!hasGT || !session.imu.sample().liveGT()){
@@ -685,15 +712,23 @@ struct Console {
         if(id>=Response && id<=CalSkip)trackAction(id);
         else if(id==shotId || id==recordId || id==picturesId)captureAction(id);
         else if(id==fullSbsCaptureId && canSwitchCapture()){
-            cfg.fullSbsCapture=!cfg.fullSbsCapture;
-            persist(true);
+            setScreenshotView(menu(b.rect,screenshotViews,cfg.fullSbsCapture));
         }
         else if(id==recordAudioId && canSwitchAudio()){
             cfg.recordAudio=!cfg.recordAudio;
             persist(true);
         }
+        else if(id==recordingEyeId && canSwitchCapture()){
+            setVideoChoice(id,menu(b.rect,recordingEyes,cfg.recordingEye));
+        }
+        else if((id==recordingSizeId || id==recordingRateId) && canSetVideo()){
+            const bool size=id==recordingSizeId;
+            setVideoChoice(id,menu(b.rect,size?recordingSizes:recordingRates,
+                                   size?videoSizeIndex():videoRateIndex()));
+        }
         else if(id>=1 && id<=int(std::size(consolePages))){
             page=id-1;
+            if(page==5 && !driver.checking()){driverNote.clear();driver.start(main);}
             if(page!=2 && sample.calibration.step!=CalStep::Idle)session.imu.calibrate(CalAction::Cancel);
         }
         else if(id>=themeId && id<themeId+3){
@@ -705,6 +740,16 @@ struct Console {
         }
         else if(id==homeId)openLink(homepageUrl);
         else if(id==licenseId)openLicense();
+        else if(id==checkDriverId && !driver.checking()){
+            driverNote.clear();driver.start(main);
+        }
+        else if(id==repairDriverId && !running && !stopping && driver.repairable()){
+            const auto prompt=L"重装GT-Tool？显示器可能短暂闪烁。";
+            if(MessageBoxW(main,i18n::tr(prompt).c_str(),i18n::tr(L"重装驱动").c_str(),
+                     MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)==IDYES && !running && !stopping){
+                driverNote.clear();driver.start(main,true);
+            }
+        }
         else if(id==updateId)update.start();
         else if(id==releaseId){auto state=update.status();openLink(state.url.empty()?releasesUrl:state.url);}
         else if(id==autoUpdateId){
@@ -794,6 +839,7 @@ struct Console {
         change();
     }
     void timer(){
+        pollDriver();
         sample=session.imu.sample();
         if(sample.liveGT() && sample.generation!=activeGeneration){
             activeGeneration=sample.generation;

@@ -49,7 +49,9 @@ public:
     // Call immediately before polling the IMU. draw() also supports callers
     // without this step, and reports any errors encountered preparing a frame.
     void waitForFrame() noexcept;
-    void captureTo(gt_capture::Control& control,bool fullSbs,bool audio);
+    void captureTo(gt_capture::Control& control,bool fullSbs,bool audio,unsigned videoHeight=2160,unsigned fps=60,unsigned eye=0);
+    bool waitForVideo() noexcept;
+    void drawVideo(float x,float y,float z,float w,float fov,const std::vector<Plane>& planes);
     // Optional late-pose path. Pass the same FOV and planes to draw().
     // It prepares scene geometry and GPU upload space before sampling the IMU.
     void waitForFrame(float horizontalFovDeg, const std::vector<Plane>& planes) noexcept;
@@ -57,6 +59,9 @@ public:
               const std::vector<Plane>& planes, std::wstring& error);
     void stop();
     RenderStats stats() const;
+#ifdef GT_ZONE_CAPTURE_TEST
+    static void checkCaptureView(unsigned output,unsigned rate,unsigned eye,unsigned height);
+#endif
 #ifdef GT_ZONE_MOTION
     bool samplePixel(unsigned& rgb);
     static bool checkSoftwareRenderer(std::wstring& error);

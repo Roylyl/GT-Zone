@@ -342,6 +342,8 @@ struct Renderer::State {
     Source source[RenderStats::maxScreens];
     CursorLayer cursor;
     gt_capture::Pipeline capture;
+    com_ptr<ID3D11DepthStencilView> videoDepth;
+    unsigned videoDepthHeight{};
     size_t count{};
     Clock::time_point sampleTime{};
     RenderStats stats{};
@@ -678,6 +680,24 @@ struct Renderer::State {
         if (hr == S_OK) ++mirror.rendered;
     }
 
+    // Reuse the current pose, native desktop SRVs and cursor. Render into
+    // the video converter's own BGRA surface, never stretch the GT buffer.
+    ID3D11RenderTargetView* paintVideo(unsigned w,unsigned h,unsigned eye) {
+        auto target=capture.sceneTarget(device.get());
+        if(!videoDepth || videoDepthHeight!=h){
+            com_ptr<ID3D11Resource> surface;
+            target->GetResource(surface.put());
+            videoDepth=createDepth(surface.as<ID3D11Texture2D>().get());
+            videoDepthHeight=h;
+        }
+        // Normally both are 16:9. Preserve the complete view on other modes.
+        const float scale=std::min(float(w)/viewWidth(),float(h)/height);
+        const float vw=viewWidth()*scale,vh=height*scale;
+        beginPass(target,videoDepth.get());
+        paintEye(int(eye),{(w-vw)*.5f,(h-vh)*.5f,vw,vh,0,1},false);
+        endPass();
+        return target;
+    }
     void paintPreview(int clientWidth,int clientHeight) {
         // Show a single undistorted left-eye image on an ordinary display.
         // Reuse this frame's uploaded view, even with late pose enabled.
@@ -776,7 +796,7 @@ struct Renderer::State {
         if(stats.cursorMask)cursor.poll(device.get(),context.get(),source,count,stats);
     }
 
-    void drawScene(FXMVECTOR orientation, float fov, const std::vector<Plane>& planes) {
+    void updatePose(FXMVECTOR orientation, float fov, const std::vector<Plane>& planes) {
         if (!(XMVectorGetX(XMQuaternionLengthSq(orientation)) > 1e-8f))
             throw winrt::hresult_invalid_argument(L"头部姿态无效");
         auto view = XMMatrixRotationQuaternion(XMQuaternionConjugate(XMQuaternionNormalize(orientation)));
@@ -800,7 +820,37 @@ struct Renderer::State {
             }
         }
         if(stats.latePose)finishUploads(true);
+    }
+    void drawScene(FXMVECTOR orientation, float fov, const std::vector<Plane>& planes) {
+        updatePose(orientation,fov,planes);
         paint(false,stats.latePose);
+    }
+
+    bool waitForVideo() noexcept {
+        const auto deadline=capture.extraDeadline();
+        // Never push a display deadline back for a recording. Near-coincident
+        // ticks use the normal GT pass instead. At most one extra frame is
+        // needed between presents (120 fps on a 60 Hz output).
+        const auto limit=nextPresent-std::chrono::milliseconds(2);
+        if(!paceTimer || deadline==Clock::time_point{} || deadline>=limit)return false;
+        const auto now=Clock::now();
+        if(now<deadline){
+            LARGE_INTEGER due{};
+            due.QuadPart=-std::max<LONGLONG>(1,std::chrono::duration_cast<std::chrono::nanoseconds>(deadline-now).count()/100);
+            if(!SetWaitableTimer(paceTimer.get(),&due,0,nullptr,nullptr,FALSE) ||
+               WaitForSingleObject(paceTimer.get(),16)!=WAIT_OBJECT_0)return false;
+        }
+        return Clock::now()<limit;
+    }
+    void extraVideo(FXMVECTOR q,float fov,const std::vector<Plane>& planes) {
+        capture.extraFrame([&](unsigned w,unsigned h,unsigned eye){
+            // The normal late-pose upload buffers have been unmapped by
+            // Present. Use the ordinary constant buffer for this pass only.
+            struct Restore { bool& flag; bool value; ~Restore(){flag=value;} } restore{stats.latePose,stats.latePose};
+            stats.latePose=false;
+            updatePose(q,fov,planes);
+            return paintVideo(w,h,eye);
+        });
     }
 
     void frame(float x, float y, float z, float w, float fov, const std::vector<Plane>& planes) {
@@ -831,7 +881,8 @@ struct Renderer::State {
             hr=chain->Present(syncInterval,0);
         }
         stats.presentCpuMs=hostMs(Clock::now()-stats.submittedAt);
-        capture.submitted(hr==S_OK);
+        capture.submitted(hr==S_OK,[this](unsigned w,unsigned h,unsigned eye){return paintVideo(w,h,eye);});
+        if(videoDepth && !capture.needsTarget())videoDepth=nullptr;
         if(tryNow && hr==DXGI_ERROR_WAS_STILL_DRAWING) {
             ++stats.skipped;
             retryPresent=true;
@@ -930,8 +981,15 @@ bool Renderer::start(HWND target, const std::vector<HMONITOR>& sources, std::wst
     }
 }
 
-void Renderer::captureTo(gt_capture::Control& control,bool fullSbs,bool audio){
-    if(state)state->capture.attach(control,fullSbs,state->outputHz,audio);
+void Renderer::captureTo(gt_capture::Control& control,bool fullSbs,bool audio,unsigned videoHeight,unsigned fps,unsigned eye){
+    if(state)state->capture.attach(control,fullSbs,state->outputHz,audio,videoHeight,fps,eye);
+}
+
+bool Renderer::waitForVideo() noexcept {
+    return state && state->waitForVideo();
+}
+void Renderer::drawVideo(float x,float y,float z,float w,float fov,const std::vector<Plane>& planes){
+    if(state)state->extraVideo(XMVectorSet(x,y,z,w),fov,planes);
 }
 
 void Renderer::waitForFrame() noexcept {

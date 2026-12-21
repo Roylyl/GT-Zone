@@ -7,6 +7,7 @@ $setup = Join-Path $root 'GT-Zone-Installer-Test.exe'
 $app = Join-Path $root 'app\GT-Zone.exe'
 $helperDir = Join-Path $root 'GT-Zone Driver Helper'
 $helper = Join-Path $helperDir 'GTZoneDriver.exe'
+$driverPackage = Join-Path $helperDir 'GT-Tool-Package.exe'
 $uninstaller = Join-Path $root 'app\Uninstall GT-Zone.exe'
 $links = @('Desktop', 'Start') | ForEach-Object { Join-Path $root "$_\GT-Zone.lnk" }
 
@@ -156,8 +157,43 @@ function Invoke-GTZoneTestWizard([string]$Language,[switch]$Uninstall) {
 }
 
 $winuiFiles = @('Microsoft.WindowsAppRuntime.Bootstrap.dll','WindowsAppSDK.txt') | ForEach-Object { Join-Path $root "app\$_" }
+function Test-GTZoneDriverFiles([switch]$Downloaded) {
+    if (!(Test-Path -LiteralPath $helper -PathType Leaf)) { throw "缺少隔离的驱动服务组件$helper" }
+    $packagePresent = Test-Path -LiteralPath $driverPackage -PathType Leaf
+    if ($packagePresent -ne $Downloaded.IsPresent) { throw '驱动安装包缓存状态不符合预期。' }
+    if ($packagePresent -and (Get-Content -LiteralPath $driverPackage -Raw) -ne 'GT-Zone isolated setup test') {
+        throw '隔离测试中只允许使用模拟驱动安装包。'
+    }
+    $leftovers = Get-ChildItem -LiteralPath $helperDir -Force | Where-Object { $_.FullName -notin @($helper,$driverPackage) }
+    if ($leftovers) { throw "服务目录有意外文件$leftovers" }
+}
+
+function Test-GTZoneRemoved {
+    $remaining = @($links + $winuiFiles + @($app,$uninstaller,$helperDir,$driverPackage) | Where-Object { Test-Path -LiteralPath $_ })
+    if ($remaining.Count) { throw "隔离卸载或回滚有残留$remaining" }
+}
+
+function Invoke-GTZoneDriverCase([hashtable]$Responses,[int]$Expected,[switch]$Uninstall) {
+    $file = $setup
+    $arguments = '/S'
+    if ($Uninstall) {
+        if ([GTZoneWizard]::Level($uninstaller) -ne 'asInvoker') { throw '只允许运行非提权隔离卸载器。' }
+        $file = Join-Path $root 'Uninstall-Test.exe'
+        Copy-Item -LiteralPath $uninstaller -Destination $file -Force
+        $arguments += " _?=$(Split-Path -Parent $app)"
+    }
+    $process = Start-Process -FilePath $file -ArgumentList $arguments -Environment $Responses -WindowStyle Hidden -PassThru
+    try {
+        if (!$process.WaitForExit(15000)) { throw '隔离驱动测试超时。' }
+        if ($process.ExitCode -ne $Expected) { throw "预期安装程序返回$Expected，实际返回$($process.ExitCode)。" }
+    } finally {
+        if (!$process.HasExited) { Stop-Process -InputObject $process -Force }
+        $process.Dispose()
+    }
+}
+
 function Test-GTZoneInstallation {
-    if (!(Test-Path -LiteralPath $helper -PathType Leaf)) { throw "缺少隔离的清理组件 $helper" }
+    Test-GTZoneDriverFiles
     foreach ($dependency in $winuiFiles) {
         if (!(Test-Path -LiteralPath $dependency -PathType Leaf)) { throw "缺少WinUI组件 $dependency" }
     }
@@ -182,7 +218,43 @@ function Test-GTZoneInstallation {
             }
         }
     } finally { foreach ($item in $icons + $images) { $item.Dispose() } }
-    Write-Output '隔离版安装正常，未自动启动。清理组件已解包，未注册服务。两个快捷方式和卸载器图标已核对。'
+    Write-Output '隔离版安装正常，未自动启动。已解包服务组件，未注册服务或下载驱动。两个快捷方式和卸载器图标已核对。'
+}
+
+# These responses only exist in the non-elevated build. Simulate the
+# download with a text marker. No service, network or device is used.
+try {
+    Invoke-GTZoneDriverCase @{ GTZONE_TEST_ENSURE_DRIVER='25' } 25
+    Test-GTZoneRemoved
+    foreach ($failure in '23','26','28') {
+        Invoke-GTZoneDriverCase @{ GTZONE_TEST_ENSURE_DRIVER='20'; GTZONE_TEST_INSTALL_DRIVER=$failure } ([int]$failure)
+        Test-GTZoneRemoved
+    }
+    # Reusing an existing driver must skip download and installation.
+    Invoke-GTZoneDriverCase @{ GTZONE_TEST_ENSURE_DRIVER='0'; GTZONE_TEST_INSTALL_DRIVER='28' } 0
+    Test-GTZoneDriverFiles
+    Invoke-GTZoneDriverCase @{ GTZONE_TEST_REMOVE_DRIVER='24' } 0 -Uninstall
+    Test-GTZoneRemoved
+
+    Invoke-GTZoneDriverCase @{ GTZONE_TEST_ENSURE_DRIVER='20' } 0
+    Test-GTZoneDriverFiles -Downloaded
+    # A managed adapter must not be reinstalled on upgrade.
+    Invoke-GTZoneDriverCase @{ GTZONE_TEST_ENSURE_DRIVER='0'; GTZONE_TEST_INSTALL_DRIVER='23' } 0
+    Test-GTZoneDriverFiles -Downloaded
+    # A failed upgrade must leave the app, helper and cache intact.
+    Invoke-GTZoneDriverCase @{ GTZONE_TEST_ENSURE_DRIVER='21' } 21
+    Test-GTZoneDriverFiles -Downloaded
+    # Busy drivers default to keep. If recording that choice fails, the
+    # uninstaller must remain available and a subsequent retry must work.
+    Invoke-GTZoneDriverCase @{ GTZONE_TEST_REMOVE_DRIVER='25'; GTZONE_TEST_KEEP_DRIVER='5' } 5 -Uninstall
+    Test-GTZoneDriverFiles -Downloaded
+    Invoke-GTZoneDriverCase @{ GTZONE_TEST_REMOVE_DRIVER='25' } 0 -Uninstall
+    Test-GTZoneRemoved
+    Write-Output '模拟驱动下载、安装失败回滚、复用、升级、卸载及缓存清理通过。未运行驱动组件。'
+} finally {
+    if (Test-Path -LiteralPath $uninstaller) {
+        Invoke-GTZoneDriverCase @{ GTZONE_TEST_REMOVE_DRIVER='0' } 0 -Uninstall
+    }
 }
 
 # Rotate languages to catch an uninstaller reusing the installer's language.
@@ -193,8 +265,7 @@ for ($i=0; $i -lt $languages.Count; $i++) {
         Invoke-GTZoneTestWizard $languages[$i]
         Test-GTZoneInstallation
         Invoke-GTZoneTestWizard $languages[($i+1)%$languages.Count] -Uninstall
-        $remaining = @($links + $winuiFiles + @($app,$uninstaller,$helperDir) | Where-Object { Test-Path -LiteralPath $_ })
-        if ($remaining.Count) { throw "隔离卸载有残留 $remaining" }
+        Test-GTZoneRemoved
         Write-Output '隔离卸载正常。'
     } finally {
         if ((Test-Path -LiteralPath $uninstaller) -and (Test-Path -LiteralPath $app)) {

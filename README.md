@@ -7,7 +7,7 @@
 <p align="center">为雷鸟GT打造的Windows空间桌面。支持1至4块独立扩展屏、曲面显示和Full SBS双眼输出。</p>
 
 <p align="center">
-  <a href="src/GT-Zone.rc"><img src="https://img.shields.io/badge/version-1.2.0-1677e8?style=flat-square" alt="版本1.2.0"></a>
+  <a href="src/GT-Zone.rc"><img src="https://img.shields.io/badge/version-2.0.0-1677e8?style=flat-square" alt="版本2.0.0"></a>
   <a href="#快速入门"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-475569?style=flat-square" alt="Windows 11 x64"></a>
   <a href="docs/GT.md"><img src="https://img.shields.io/badge/RayNeo%20GT-3DoF-1677e8?style=flat-square" alt="雷鸟GT头部追踪"></a>
   <a href="#画面与刷新率"><img src="https://img.shields.io/badge/display-4K%20%2F%20120Hz-1677e8?style=flat-square" alt="4K虚拟桌面与120Hz刷新率"></a>
@@ -34,10 +34,22 @@
 
 准备一台运行Windows 11 x64、支持Direct3D 11的电脑和一副雷鸟GT。电脑的USB-C接口和连接线都需要支持视频输出与USB数据传输。
 
-### 安装驱动和应用
+### 安装GT-Zone
 
-1. 从[Cherry驱动发布帖](https://github.com/MolotovCherry/virtual-display-rs/issues/115)下载支持0.4协议的`driver.zip`，按[手动安装说明](https://github.com/MolotovCherry/virtual-display-rs#how-to-install-portable-version)安装。打开“设备管理器→显示适配器”，确认出现“Virtual Display”。
-2. 从[GT-Zone发行页](https://github.com/Roylyl/GT-Zone/releases)下载`GT-Zone-1.2.0-Setup-x64.exe`，运行安装程序并授予管理员权限。安装程序会一并安装[驱动内存清理服务](#停止后清理驱动内存)，默认创建桌面快捷方式。
+1. 从[发行页](https://github.com/Roylyl/GT-Zone/releases)下载`GT-Zone-2.0.0-Setup-x64.exe`。只需这一个文件。首次安装驱动时请保持联网。
+2. 如果旧版正在运行，先停止空间桌面，再右键点击任务栏通知区的GT-Zone图标，选择“退出GT-Zone控制台”。
+3. 双击安装包，在Windows权限提示中选择“是”，按向导完成安装。默认会在桌面创建GT-Zone快捷方式。
+
+安装程序只请求一次管理员权限。需要新装驱动时，GT-Zone会从`builds.parsec.app`自动下载原厂安装程序，核对文件和厂商签名后安装。驱动采用微软签名的Parsec VDD 0.45.0.0，在“设备管理器→显示适配器”中显示为`GT-Tool`。整个过程无需手动添加设备，也不会导入证书。
+
+| 安装前的设备状态 | 安装程序的操作 |
+| --- | --- |
+| 尚未安装Parsec VDD | 自动下载并安装驱动，创建GT-Tool设备 |
+| 已有空闲的Parsec VDD 0.45.0.0 | 直接使用原设备，暂时将显示名称改为GT-Tool，卸载时恢复原名 |
+| 已有GT-Zone管理的GT-Tool | 在现有设备上完成升级，不重复创建设备 |
+| 驱动版本不兼容或设备冲突 | 保留原设备并提示原因。若设备正在使用，请先关闭其他虚拟屏再重试 |
+
+从旧版升级时，无需卸载Cherry。GT-Zone不会改动原有的Cherry设备、驱动或配置。
 
 控制台使用WinUI 3。缺少[Windows App Runtime 1.8 x64](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads)时，程序会使用兼容界面。
 
@@ -92,17 +104,19 @@
 
 启动空间桌面后，在左侧选择“录制”，或按`Ctrl+Alt+A`截屏、`Ctrl+Alt+S`开始或结束录屏。PNG截图和MP4视频直接保存在Windows桌面。点“打开桌面”即可找到文件。
 
-| 录制设置 | 截图和视频保存的画面 | 录屏目标帧率 |
-| --- | --- | --- |
-| 2D模式 | 当前视角，尺寸与GT渲染窗口一致 | 跟随GT输出，120Hz时为120fps |
-| SBS-3D默认 | 左眼单视角，1920×1080 | 60fps |
-| SBS-3D开启“Full-SBS录制” | 左右眼并排，3840×1080 | 60fps |
+2D模式录制当前视角。SBS-3D模式默认录制左右眼并排的画面，也可只录左眼或右眼。单眼录屏与2D共用分辨率和帧率设置，默认4K/60fps。
 
-- 在普通显示器上回看时，保留默认单视角即可。想在眼镜里回看立体效果，录制前开启“Full-SBS录制”。
+| 显示模式 | 录屏分辨率 | 目标帧率 |
+| --- | --- | --- |
+| 2D、SBS左眼或右眼 | 1080p（1920×1080）、2K（2560×1440）、4K（3840×2160） | 60、90或120fps |
+| SBS双眼（默认） | 固定为3840×1080，左右眼并排 | 固定为60fps |
+
+- SBS模式下，GT和虚拟屏仍以60Hz运行。单眼录屏选择90或120fps时，转头视角可以更频繁地更新，虚拟屏内的游戏、视频等内容每秒最多更新60次。
+- SBS模式下，截图默认保存左眼画面（1920×1080），也可选择左右眼并排（3840×1080）。截图选项不影响录屏。
 - “录制系统声音”默认开启，采集Windows默认播放设备的声音，不使用麦克风。视频采用H.264编码，音轨为48kHz双声道AAC。更换播放设备后请重新开始录制。
 - 按下录屏快捷键后会短暂显示“准备录屏…”。顶部出现红点和计时后，画面和声音开始写入文件。准备期间再次按快捷键可取消。
 - 截屏成功后，视野中央的“已截屏”停留1秒再淡出。SBS模式下双眼都能看到这些提示，文件中不会出现提示或计时条。
-- 停止空间桌面会自动结束录屏并保存。编码跟不上时，GT-Zone优先保证眼镜显示，可在“录制”页查看丢帧数。
+- 实际录屏帧率取决于渲染和编码速度，GT-Zone不会插帧。若“录制”页的丢帧数持续增加，可在下次录制2D或单眼画面前调低帧率或分辨率。停止空间桌面会自动结束录屏并保存。
 
 ## 画面与刷新率
 
@@ -161,23 +175,41 @@ GT-Zone默认使用六轴追踪。在“头部追踪→响应与稳定性”中�
 
 </details>
 
-### 停止后清理驱动内存
+### 检查和重装驱动
 
-GT-Zone包含按需启动的`GTZoneCherryCleanup`服务。安装时授权一次，日常使用无需以管理员身份运行。卸载应用时会移除服务，保留Cherry驱动、设置和日志。
+打开“设置→虚拟显示驱动”即可查看“驱动状态”。如果空间桌面提示无法连接驱动，先停止空间桌面，再点击“检查驱动”刷新状态。检查不会改动驱动。
+
+需要修复时，先关闭正在使用虚拟屏的应用，再点击“重装驱动”并确认管理员权限。已有兼容设备时，GT-Zone会在原设备上重新应用驱动。需要重新安装原厂程序时，优先使用已校验的本地缓存，缺少安装文件时自动联网获取。
+
+### 临时显示模式与驱动清理
+
+安装时会注册按需启动的系统服务。启动空间桌面时，服务为虚拟屏设置所需的分辨率和刷新率。停止后回收本次创建的虚拟屏及临时显示模式，日常使用无需以管理员身份运行控制台。
+
+Parsec VDD提供5个自定义显示模式槽位。GT-Zone优先复用已有的相同模式，只在空位写入新配置，保留用户原有设置。空位不足时，可以让多块屏使用相同的分辨率和刷新率，减少所需的模式数量。
 
 | 清理方式 | 停止空间桌面后的操作 |
 | --- | --- |
-| 智能（256MiB），默认 | Cherry驱动宿主的私有提交量持续达到256MiB时，重启空闲的Cherry设备 |
+| 智能（256MiB），默认 | 驱动宿主的私有提交量持续达到256MiB时，重启空闲的GT-Tool设备 |
 | 每次停止后 | 跳过内存阈值判断，确认设备空闲后重启 |
 | 关闭 | 释放画面资源、回收虚拟屏并恢复原显示布局 |
 
-还有其他Cherry虚拟屏、无法确认驱动空闲或原布局尚未恢复时，程序会跳过重启。导出日志后，查找`driver`记录可查看清理前后的内存占用或跳过原因。
+还有其他虚拟屏在使用该驱动、无法确认驱动空闲或原布局尚未恢复时，程序会跳过重启。导出日志后，查找`driver`记录可查看清理前后的内存占用或跳过原因。
+
+### 卸载GT-Zone
+
+在Windows“设置→应用→安装的应用”中找到GT-Zone，选择“卸载”。卸载程序会移除应用、驱动服务和安装缓存，保留个人设置和日志。
+
+- 如果电脑原本就有同版本的Parsec VDD，卸载时恢复原设备名称，保留设备和驱动。
+- 如果Parsec VDD由GT-Zone首次安装，卸载时会一并移除。
+- 如果设备仍在使用、存在冲突或归属不明，卸载程序不会强制移除或切换驱动。
 
 ## 常见问题
 
 | 现象 | 处理方法 |
 | --- | --- |
 | 眼镜有画面，启动按钮却是灰色 | 确认GT独立显示，眼镜和控制台的模式一致。在“实时诊断”检查USB接口、更新率和最近收包时间 |
+| 安装时无法下载驱动 | 确认电脑能访问`builds.parsec.app`，然后点击“重试” |
+| 无法连接虚拟显示驱动 | 在“设置→虚拟显示驱动”中点击“检查驱动”，必要时[重装驱动](#检查和重装驱动)。如果提示版本冲突，请附上提示内容反馈 |
 | 提示GT不支持120Hz | 停止空间桌面，把所有虚拟屏改为60Hz后重新启动 |
 | 新窗口被GT全屏画面遮住 | 在“空间桌面”点击“找回窗口”，或开启“自动将GT窗口移到A屏” |
 | 转头后画面倾斜或偏移 | 确认眼镜仍处于Follow模式。坐正并保持头部静止，再按`Ctrl+Alt+R`。详见[头部追踪与校正](docs/GT.md) |
@@ -193,7 +225,11 @@ GT-Zone包含按需启动的`GTZoneCherryCleanup`服务。安装时授权一次�
 .\build.ps1 app
 ```
 
-首次构建会从NuGet获取Windows App SDK 1.8组件，缓存到`obj\winui`。编译完成后运行`bin\GT-Zone.exe`。生成安装包还需要NSIS 3和x86-unicode版StdUtils插件，可通过`GTZONE_MAKENSIS`和`GTZONE_STDUTILS`指定对应文件路径。
+首次构建会从NuGet获取Windows App SDK 1.8组件，缓存到`obj\winui`。编译完成后运行`bin\GT-Zone.exe`。`app`目标只编译应用，测试空间桌面前可通过GT-Zone安装包安装GT-Tool。
+
+生成安装包需要PowerShell 7.2或更高版本、NSIS 3和x86-unicode版StdUtils插件。可通过`GTZONE_MAKENSIS`和`GTZONE_STDUTILS`指定编译器和插件路径。
+
+GT-Zone仅发布一个EXE安装包。构建和打包阶段不下载或捆绑Parsec驱动二进制文件。原厂安装程序由用户电脑在安装时按需获取。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -214,7 +250,7 @@ GT-Zone包含按需启动的`GTZoneCherryCleanup`服务。安装时授权一次�
 - WinUI 3使用Windows App SDK。[Microsoft许可条款](LICENSES/WindowsAppSDK.txt)
 - GT设备识别和姿态读取参考了[verncat的RayNeo实现](https://github.com/verncat/RayNeo-Air-3S-Pro-OpenVR)和[wheaney的分支](https://github.com/wheaney/RayNeo-Air-3S-Pro-OpenVR)。[许可声明](LICENSES/RayNeo-SDK-MIT.txt)
 - Windows扩展屏、画面捕获和空间渲染参考了[Screen-XREAL-1S](https://github.com/nikryden/Screen-XREAL-1S)。[许可声明](LICENSES/Screen-XREAL-1S-MIT.txt)
-- 虚拟显示驱动由Cherry的[virtual-display-rs](https://github.com/MolotovCherry/virtual-display-rs)项目提供。
+- GT-Tool的驱动控制接口参考了[nomi-san/parsec-vdd](https://github.com/nomi-san/parsec-vdd)的MIT许可源码。Parsec VDD驱动由Parsec提供，适用原厂许可。
 
 ## 捐赠
 
